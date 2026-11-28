@@ -4,16 +4,25 @@ import json
 
 import pytest
 
+import usbip_lib.monitor as monitor_module
+
 from usbip_lib.monitor import (
     attempt_reattach,
     check_dependent_app_health,
     clear_app_health_state,
     clear_flapping_state,
     clear_cooldowns,
+    clear_recovery_state,
     evaluate_flapping_clear,
     find_missing_devices,
+    find_unresolved_devices,
     is_on_cooldown,
+    publish_status,
     record_flapping_recovery,
+    record_recovery_failure,
+    recovery_due,
+    recovery_failures,
+    resolve_unresolved_devices,
     run_post_reattach_actions,
     restart_dependent_apps,
     select_apps_to_restart,
@@ -709,47 +718,279 @@ class TestSelectAppsToRestart:
         logger.warning.assert_not_called()
 
 
-class TestManifestRefresh:
-    def test_refresh_device_manifest_rediscovers_configured_devices(self, mocker):
-        from usbip_lib.monitor import refresh_device_manifest
+CONFIG_TWO_STICKS = {
+    "usbipd_server_address": "192.168.1.44",
+    "devices": [
+        {"name": "Z-Wave", "device_or_bus_id": "0658:0200"},
+        {"name": "Zigbee", "device_or_bus_id": "10c4:ea60"},
+    ],
+}
+MANIFEST_ZWAVE_ONLY = [
+    {
+        "server": "192.168.1.44",
+        "bus_id": "1-1.2",
+        "name": "Z-Wave",
+        "configured_as": "0658:0200",
+        "delay": 2,
+        "retries": 3,
+    }
+]
+ZIGBEE_UNRESOLVED = {
+    "name": "Zigbee",
+    "server": "192.168.1.44",
+    "device_or_bus_id": "10c4:ea60",
+}
 
-        logger = mocker.Mock()
+
+class TestUnresolvedDevices:
+    """A device the server does not offer never reaches the manifest."""
+
+    def test_device_absent_from_manifest_is_unresolved(self):
+        assert find_unresolved_devices(CONFIG_TWO_STICKS, MANIFEST_ZWAVE_ONLY) == [
+            ZIGBEE_UNRESOLVED
+        ]
+
+    def test_nothing_unresolved_when_manifest_is_complete(self):
+        manifest = MANIFEST_ZWAVE_ONLY + [
+            {
+                "server": "192.168.1.44",
+                "bus_id": "1-1.1.3",
+                "configured_as": "10c4:ea60",
+            }
+        ]
+        assert find_unresolved_devices(CONFIG_TWO_STICKS, manifest) == []
+
+    def test_empty_manifest_leaves_every_device_unresolved(self):
+        names = [d["name"] for d in find_unresolved_devices(CONFIG_TWO_STICKS, [])]
+        assert names == ["Z-Wave", "Zigbee"]
+
+    def test_device_with_own_server_is_matched_on_that_server(self):
         config = {
             "usbipd_server_address": "192.168.1.44",
-            "devices": [{"name": "Zigbee", "device_or_bus_id": "10c4:ea60"}],
+            "devices": [
+                {
+                    "name": "Z-Wave",
+                    "device_or_bus_id": "0658:0200",
+                    "server": "10.0.0.9",
+                }
+            ],
         }
-        discovery = [
-            {
-                "server": "192.168.1.44",
-                "busid": "1-1.2",
-                "name": "Silicon Labs CP210x UART Bridge",
-                "device_id": "10c4:ea60",
-            }
+        assert find_unresolved_devices(config, MANIFEST_ZWAVE_ONLY) == [
+            {"name": "Z-Wave", "server": "10.0.0.9", "device_or_bus_id": "0658:0200"}
         ]
-        manifest = [
-            {
-                "server": "192.168.1.44",
-                "bus_id": "1-1.2",
-                "name": "Zigbee",
-                "delay": 2,
-                "retries": 3,
-            }
-        ]
-        mocker.patch(
-            "usbip_lib.monitor.get_unique_servers", return_value={"192.168.1.44"}
-        )
-        discover_mock = mocker.patch(
-            "usbip_lib.monitor.discover_devices", return_value=discovery
-        )
-        build_mock = mocker.patch(
-            "usbip_lib.monitor.build_device_manifest", return_value=manifest
-        )
-        write_mock = mocker.patch("usbip_lib.monitor.write_device_manifest")
 
-        assert refresh_device_manifest(config, logger) == manifest
-        discover_mock.assert_called_once_with(["192.168.1.44"])
-        build_mock.assert_called_once_with(config, discovery)
-        write_mock.assert_called_once_with(manifest)
+    def test_resolve_adds_offered_device_and_keeps_attached_one(self, mocker):
+        # The server lists only what it can still export: the attached Z-Wave
+        # stick is absent from the discovery and must stay in the manifest.
+        discover = mocker.patch(
+            "usbip_lib.monitor.discover_devices",
+            return_value=[
+                {
+                    "server": "192.168.1.44",
+                    "busid": "1-1.1.3",
+                    "name": "CP210x",
+                    "device_id": "10c4:ea60",
+                }
+            ],
+        )
+        write = mocker.patch("usbip_lib.monitor.write_device_manifest")
+        build = mocker.spy(monitor_module, "build_device_manifest")
+
+        manifest = resolve_unresolved_devices(
+            CONFIG_TWO_STICKS, MANIFEST_ZWAVE_ONLY, [ZIGBEE_UNRESOLVED], mocker.Mock()
+        )
+
+        discover.assert_called_once_with(["192.168.1.44"])
+        # Only the unresolved device is resolved again.
+        assert [d["name"] for d in build.call_args.args[0]["devices"]] == ["Zigbee"]
+        assert [(d["name"], d["bus_id"]) for d in manifest] == [
+            ("Z-Wave", "1-1.2"),
+            ("Zigbee", "1-1.1.3"),
+        ]
+        write.assert_called_once_with(manifest)
+        assert find_unresolved_devices(CONFIG_TWO_STICKS, manifest) == []
+
+    def test_resolve_leaves_manifest_alone_while_server_offers_nothing(self, mocker):
+        mocker.patch("usbip_lib.monitor.discover_devices", return_value=[])
+        write = mocker.patch("usbip_lib.monitor.write_device_manifest")
+
+        manifest = resolve_unresolved_devices(
+            CONFIG_TWO_STICKS, MANIFEST_ZWAVE_ONLY, [ZIGBEE_UNRESOLVED], mocker.Mock()
+        )
+
+        assert manifest == MANIFEST_ZWAVE_ONLY
+        write.assert_not_called()
+
+
+class TestRecoveryPacing:
+    def setup_method(self):
+        clear_recovery_state()
+
+    def test_unknown_device_is_due(self):
+        assert recovery_due("srv:1-1")
+
+    def test_fast_retries_then_slow(self):
+        assert record_recovery_failure("srv:1-1", now=0) is False
+        assert recovery_due("srv:1-1", now=30)
+        assert record_recovery_failure("srv:1-1", now=30) is False
+        # Third failed cycle switches to slow retries and says so once.
+        assert record_recovery_failure("srv:1-1", now=60) is True
+        assert not recovery_due("srv:1-1", now=90)
+        assert not recovery_due("srv:1-1", now=359)
+        assert recovery_due("srv:1-1", now=360)
+        assert record_recovery_failure("srv:1-1", now=360) is False
+        assert not recovery_due("srv:1-1", now=400)
+        assert recovery_failures("srv:1-1") == 4
+
+    def test_clear_restores_fast_retries(self):
+        for now in (0, 30, 60):
+            record_recovery_failure("srv:1-1", now=now)
+        clear_recovery_state("srv:1-1")
+        assert recovery_due("srv:1-1", now=61)
+        assert recovery_failures("srv:1-1") == 0
+
+    def test_devices_are_paced_independently(self):
+        for now in (0, 30, 60):
+            record_recovery_failure("srv:1-1", now=now)
+        assert recovery_due("srv:1-2", now=61)
+
+
+class TestRestartBudget:
+    """An app that keeps crashing is not restarted forever."""
+
+    APP = {"name": "Z2M", "slug": "z2m", "devices": ["Zigbee"]}
+
+    @pytest.fixture(autouse=True)
+    def _patched(self, mocker):
+        clear_app_health_state()
+        mocker.patch("usbip_lib.monitor.time.sleep")
+        self.state = mocker.patch(
+            "usbip_lib.monitor.get_app_state", return_value="error"
+        )
+        self.restart = mocker.patch("usbip_lib.monitor.restart_app", return_value=True)
+        self.notify = mocker.patch("usbip_lib.monitor.send_ha_notification")
+        self.event = mocker.patch("usbip_lib.monitor.write_event")
+        self.logger = mocker.Mock()
+
+    def _cycle(self, now, unavailable=None):
+        return check_dependent_app_health(
+            [self.APP], 3, self.logger, unavailable_devices=unavailable, now=now
+        )
+
+    def _events(self, event_type):
+        return [c for c in self.event.call_args_list if c.args[0] == event_type]
+
+    def test_stops_after_three_cycles_and_reports_once(self):
+        results = [self._cycle(now) for now in (0, 30, 60, 90, 120)]
+
+        assert self.restart.call_count == 3
+        assert results == [[], [], [], ["Z2M"], ["Z2M"]]
+        assert len(self._events("app_restart_giveup")) == 1
+        titles = [c.args[0] for c in self.notify.call_args_list]
+        assert titles.count("USB/IP: App Restart Given Up") == 1
+
+    def test_refused_restart_does_not_use_up_the_budget(self):
+        self.restart.return_value = False
+        results = [self._cycle(now) for now in (0, 30, 60, 90, 120)]
+
+        assert results == [[], [], [], [], []]
+        assert self._events("app_restart_giveup") == []
+        # 5 cycles with 3 Supervisor calls each.
+        assert self.restart.call_count == 15
+
+    def test_unreadable_state_does_not_reset_the_stable_run(self):
+        for now in (0, 30, 60, 90):
+            self._cycle(now)
+        for now, state in ((120, "started"), (270, "unknown"), (420, "started")):
+            self.state.return_value = state
+            result = self._cycle(now)
+
+        assert result == []
+
+    def test_app_is_not_restarted_while_its_device_is_missing(self):
+        for now in (0, 30, 60, 90):
+            assert self._cycle(now, unavailable={"Zigbee"}) == []
+
+        self.restart.assert_not_called()
+        assert len(self._events("app_restart_skipped")) == 1
+
+    def test_missing_device_of_another_app_does_not_block(self):
+        self._cycle(0, unavailable={"Z-Wave"})
+        assert self.restart.call_count == 1
+
+    def test_app_without_device_list_is_restarted_despite_missing_device(self):
+        check_dependent_app_health(
+            [{"name": "Z2M", "slug": "z2m"}],
+            3,
+            self.logger,
+            unavailable_devices={"Zigbee"},
+            now=0,
+        )
+        assert self.restart.call_count == 1
+
+    def test_short_recovery_does_not_refill_the_budget(self):
+        # The app comes up after each restart and crashes again within minutes.
+        for now, state in (
+            (0, "error"),
+            (30, "started"),
+            (60, "error"),
+            (90, "started"),
+            (120, "error"),
+            (150, "started"),
+            (180, "error"),
+        ):
+            self.state.return_value = state
+            self._cycle(now)
+
+        assert self.restart.call_count == 3
+
+    def test_stable_run_refills_the_budget(self):
+        for now in (0, 30, 60, 90):
+            self._cycle(now)
+        self.state.return_value = "started"
+        assert self._cycle(120) == ["Z2M"]
+        assert self._cycle(420) == []
+        self.state.return_value = "error"
+        self._cycle(450)
+
+        assert self.restart.call_count == 4
+
+    def test_device_recovery_refills_the_budget(self):
+        for now in (0, 30, 60, 90):
+            self._cycle(now)
+        restart_dependent_apps([self.APP], 3, self.logger)
+        assert self._cycle(120) == []
+
+        assert self.restart.call_count == 5
+
+
+class TestPublishStatus:
+    def test_problem_while_a_device_is_not_offered(self, mocker):
+        set_state = mocker.patch("usbip_lib.monitor.set_ha_state", return_value=True)
+
+        publish_status([], [ZIGBEE_UNRESOLVED], [])
+
+        entity_id, state, attributes = set_state.call_args.args
+        assert (entity_id, state) == ("binary_sensor.usbip_client_problem", "on")
+        assert attributes["devices_not_offered_by_server"] == ["Zigbee"]
+        assert attributes["device_class"] == "problem"
+
+    def test_problem_for_missing_device_or_given_up_app(self, mocker):
+        set_state = mocker.patch("usbip_lib.monitor.set_ha_state", return_value=True)
+
+        publish_status([{"name": "Zigbee", "bus_id": "1-1.1.3"}], [], ["Z2M"])
+
+        _, state, attributes = set_state.call_args.args
+        assert state == "on"
+        assert attributes["devices_not_attached"] == ["Zigbee"]
+        assert attributes["apps_not_restarted"] == ["Z2M"]
+
+    def test_no_problem_when_everything_is_attached(self, mocker):
+        set_state = mocker.patch("usbip_lib.monitor.set_ha_state", return_value=True)
+
+        publish_status([], [], [])
+
+        assert set_state.call_args.args[1] == "off"
 
 
 class TestPostReattachActions:

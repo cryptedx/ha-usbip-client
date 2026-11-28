@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from usbip_lib.monitor import clear_recovery_state
+
 from testdata import (
     SAMPLE_APP_CONFIG,
     SAMPLE_DEVICE_MANIFEST,
@@ -36,7 +38,9 @@ def _run_monitor_cycle(
     post_reattach_actions=(),
     manifest=None,
     missing=None,
+    unresolved=(),
     real_restart=False,
+    options_readable=True,
 ):
     device = {"name": "Stick", "server": "usbip-host", "bus_id": "1-2"}
     manifest = [device] if manifest is None else manifest
@@ -60,15 +64,27 @@ def _run_monitor_cycle(
     if not real_restart:
         restart_apps = mocker.patch("usbip_lib.monitor.restart_dependent_apps")
 
-    mocker.patch("usbip_lib.config.get_app_config", return_value=config)
+    # The first read happens at service start, the second in the cycle.
+    mocker.patch(
+        "usbip_lib.config.get_app_config",
+        side_effect=[config, config if options_readable else {}, config],
+    )
     mocker.patch("usbip_lib.events.write_event")
     mocker.patch("usbip_lib.logging_setup.setup_logging", return_value=logger)
-    mocker.patch("usbip_lib.monitor.check_dependent_app_health")
+    health = mocker.patch("usbip_lib.monitor.check_dependent_app_health")
     mocker.patch("usbip_lib.monitor.evaluate_flapping_clear", return_value=None)
     mocker.patch("usbip_lib.monitor.find_missing_devices", return_value=missing)
     mocker.patch("usbip_lib.monitor.is_on_cooldown", return_value=False)
     mocker.patch("usbip_lib.monitor.record_flapping_recovery", return_value=None)
-    mocker.patch("usbip_lib.monitor.refresh_device_manifest")
+    clear_recovery_state()
+    health.return_value = []
+    mocker.patch(
+        "usbip_lib.monitor.find_unresolved_devices", return_value=list(unresolved)
+    )
+    resolve = mocker.patch(
+        "usbip_lib.monitor.resolve_unresolved_devices", return_value=manifest
+    )
+    status = mocker.patch("usbip_lib.monitor.publish_status")
     post_actions = mocker.patch("usbip_lib.monitor.run_post_reattach_actions")
     mocker.patch("usbip_lib.monitor.set_cooldown")
     mocker.patch("usbip_lib.usbip.parse_usbip_port", return_value=[])
@@ -82,10 +98,13 @@ def _run_monitor_cycle(
     return {
         "attempt": attempt,
         "device": device,
+        "health": health,
         "logger": logger,
         "notify": notify,
         "post_actions": post_actions,
+        "resolve": resolve,
         "restart_apps": restart_apps,
+        "status": status,
     }
 
 
@@ -446,3 +465,89 @@ class TestDetachCleanupLogic:
         cleanup_temp_files()
 
         assert not manifest_path.exists()
+
+
+class TestMonitorDeadLink:
+    """A stick the server does not offer, or that cannot be reattached."""
+
+    UNRESOLVED = {
+        "name": "Zigbee Stick",
+        "server": "usbip-host",
+        "device_or_bus_id": "10c4:ea60",
+    }
+
+    def test_stick_not_offered_at_startup_is_looked_up_and_reported(self, mocker):
+        env = _run_monitor_cycle(
+            mocker,
+            reattach_retries=3,
+            restart_retries=3,
+            reattach_result=True,
+            dependent_apps=[ZIGBEE_APP, ZWAVE_APP],
+            manifest=[ZWAVE_STICK],
+            missing=[],
+            unresolved=[self.UNRESOLVED],
+        )
+
+        assert env["resolve"].call_args.args[2] == [self.UNRESOLVED]
+        env["attempt"].assert_not_called()
+        assert env["health"].call_args.kwargs["unavailable_devices"] == {"Zigbee Stick"}
+        env["status"].assert_called_once_with([], [self.UNRESOLVED], [])
+
+    def test_failed_reattach_blocks_app_restart_and_reports_problem(self, mocker):
+        env = _run_monitor_cycle(
+            mocker,
+            reattach_retries=3,
+            restart_retries=3,
+            reattach_result=False,
+            dependent_apps=[ZIGBEE_APP, ZWAVE_APP],
+            manifest=[ZWAVE_STICK, ZIGBEE_STICK],
+            missing=[ZIGBEE_STICK],
+        )
+
+        env["restart_apps"].assert_not_called()
+        assert env["health"].call_args.kwargs["unavailable_devices"] == {"Zigbee Stick"}
+        env["status"].assert_called_once_with([ZIGBEE_STICK], [], [])
+
+    def test_recovered_stick_does_not_restart_app_of_unoffered_stick(self, mocker):
+        env = _run_monitor_cycle(
+            mocker,
+            reattach_retries=3,
+            restart_retries=3,
+            reattach_result=True,
+            dependent_apps=[ZIGBEE_APP, ZWAVE_APP],
+            manifest=[ZWAVE_STICK],
+            missing=[ZWAVE_STICK],
+            unresolved=[self.UNRESOLVED],
+        )
+
+        env["restart_apps"].assert_called_once_with([ZWAVE_APP], 3, env["logger"])
+
+    def test_cycle_without_readable_options_reports_nothing(self, mocker):
+        # An empty config must not publish "no problem" for a missing stick.
+        env = _run_monitor_cycle(
+            mocker,
+            reattach_retries=3,
+            restart_retries=3,
+            reattach_result=False,
+            dependent_apps=[ZIGBEE_APP],
+            manifest=[ZIGBEE_STICK],
+            missing=[ZIGBEE_STICK],
+            options_readable=False,
+        )
+
+        env["attempt"].assert_not_called()
+        env["health"].assert_not_called()
+        env["status"].assert_not_called()
+
+    def test_healthy_cycle_reports_no_problem(self, mocker):
+        env = _run_monitor_cycle(
+            mocker,
+            reattach_retries=3,
+            restart_retries=3,
+            reattach_result=True,
+            manifest=[ZWAVE_STICK],
+            missing=[],
+        )
+
+        env["resolve"].assert_not_called()
+        env["status"].assert_called_once_with([], [], [])

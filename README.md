@@ -15,7 +15,7 @@ Special thanks to [rogerfar](https://github.com/rogerfar) and [Rene-Sackers](htt
 ## Contributing
 
 For development, contribution, architecture details, and release automation see [DEVELOPER.md](DEVELOPER.md).
-For apppublishing workflow see [docs/publishing.md](docs/publishing.md).
+For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
 
 ## Features
 
@@ -65,6 +65,8 @@ For apppublishing workflow see [docs/publishing.md](docs/publishing.md).
 - **dependent_apps**: Optional list with `name`, `slug` and optional `devices`.
   - **devices**: Names of the devices this app uses, spelled exactly like `name` in the `devices` option below. After a reattach, the app restarts only if one of these devices came back. Without this list, the app restarts after every reattach. If a listed name is not a configured device, the app also restarts after every reattach and the log shows a warning. Set this list in the app options; the WebUI keeps it but does not edit it.
 - **post_reattach_actions**: Optional HTTP actions after a successful device reattach. Supports `GET` and `POST`; timeout is capped at `3` seconds. Configure these in the WebUI Configuration tab or Home Assistant app options.
+- **Recovery limits**: A lost device is retried in 3 monitor cycles, then every 5 minutes. An unhealthy dependent app is restarted in at most 3 monitor cycles until it has run for 5 minutes again; an app with a `devices` list is not restarted while one of those devices is not attached.
+- **Problem sensor**: The monitor publishes `binary_sensor.usbip_client_problem`. It is `on` while a configured device is not attached or a dependent app was given up on; the attributes `devices_not_attached`, `devices_not_offered_by_server` and `apps_not_restarted` name them. The entity is set through the Home Assistant API, so it has no settings page and reappears within one monitor cycle after a Home Assistant restart.
 - **Recommended for dependent apps**: Let USB/IP Client manage dependent apps and disable **Start on boot** and **Watchdog** for each of them in Home Assistant.
 - **devices**: Device list containing:
   - **name**: Display name.

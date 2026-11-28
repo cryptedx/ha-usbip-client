@@ -1,10 +1,12 @@
 #!/command/with-contenv python3
 """s6 service run script: Monitor USB/IP devices and dependent apps.
 
-Periodically checks that all expected USB/IP devices are still attached.
-If a device is lost, attempts auto-reattach and notifies the user via
-Home Assistant persistent notifications. Also monitors the health of
-configured dependent apps and restarts those using a reattached device.
+Periodically checks that all configured USB/IP devices are attached, also
+those the server did not offer at startup. If a device is lost, attempts
+auto-reattach and notifies the user via Home Assistant persistent
+notifications. Also monitors the health of configured dependent apps and
+restarts those using a reattached device. The result of each cycle is
+published as a problem sensor.
 """
 
 import logging
@@ -15,20 +17,28 @@ from usbip_lib.config import (
     get_app_config,
     send_ha_notification,
 )
+from usbip_lib.constants import RECOVERY_SLOW_INTERVAL_SECONDS
 from usbip_lib.events import write_event
 from usbip_lib.logging_setup import setup_logging
 from usbip_lib.monitor import (
     attempt_reattach,
     check_dependent_app_health,
+    clear_recovery_state,
     evaluate_flapping_clear,
     find_missing_devices,
+    find_unresolved_devices,
     is_on_cooldown,
+    publish_status,
     record_flapping_recovery,
-    refresh_device_manifest,
+    record_recovery_failure,
+    recovery_due,
+    recovery_failures,
+    resolve_unresolved_devices,
     restart_dependent_apps,
     run_post_reattach_actions,
     select_apps_to_restart,
     set_cooldown,
+    unresolved_device_key,
 )
 from usbip_lib.usbip import (
     parse_usbip_port,
@@ -58,18 +68,51 @@ def main() -> int:
         try:
             # Re-read config each cycle to pick up changes from WebUI
             config = get_app_config()
+            if not config:
+                # Without the options every device and app would look fine.
+                logger.warning("Could not read the app options; skipping this cycle.")
+                time.sleep(monitor_interval)
+                continue
             dependent_apps = config.get("dependent_apps", [])
             post_reattach_actions = config.get("post_reattach_actions", [])
 
             # Read manifest to know expected devices
             manifest = read_device_manifest()
-            if not manifest:
-                logger.debug("No device manifest found — attempting rediscovery.")
-                manifest = refresh_device_manifest(config, logger)
-                if not manifest:
-                    logger.debug("No device manifest found — nothing to monitor.")
-                    time.sleep(monitor_interval)
-                    continue
+
+            # Devices the server did not offer when the manifest was built
+            unresolved = find_unresolved_devices(config, manifest)
+            due = [
+                d for d in unresolved if recovery_due(unresolved_device_key(d))
+            ]
+            if due:
+                manifest = resolve_unresolved_devices(config, manifest, due, logger)
+                unresolved = find_unresolved_devices(config, manifest)
+                still_unresolved = {unresolved_device_key(d) for d in unresolved}
+                for dev in due:
+                    device_key = unresolved_device_key(dev)
+                    if device_key not in still_unresolved:
+                        clear_recovery_state(device_key)
+                        continue
+                    if record_recovery_failure(device_key):
+                        logger.error(
+                            "Server %s still does not offer %s (%s). It may hold "
+                            "the device for a dead connection. Retrying every %ds.",
+                            dev["server"], dev["name"], dev["device_or_bus_id"],
+                            RECOVERY_SLOW_INTERVAL_SECONDS,
+                        )
+                        write_event(
+                            "device_not_offered",
+                            f"{dev['name']} not offered by server",
+                            device=dev["name"],
+                            server=dev["server"],
+                        )
+                        send_ha_notification(
+                            "USB/IP: Device Not Offered",
+                            f"Server {dev['server']} does not offer {dev['name']} "
+                            f"({dev['device_or_bus_id']}). Check that it is plugged "
+                            "in and not held by a dead connection on the server.",
+                            notification_type="reattach_failed",
+                        )
 
             # Get currently attached devices
             attached = parse_usbip_port()
@@ -80,23 +123,29 @@ def main() -> int:
 
             # Detect missing devices
             missing = find_missing_devices(manifest, attached)
+            reattached = []
 
             if missing:
-                logger.warning(
-                    "%d device(s) missing: %s",
-                    len(missing),
-                    ", ".join(d.get("name", d["bus_id"]) for d in missing),
-                )
+                retry_now = [
+                    d for d in missing
+                    if recovery_due(f"{d.get('server', '')}:{d.get('bus_id', '')}")
+                ]
+                if retry_now:
+                    logger.warning(
+                        "%d device(s) missing: %s",
+                        len(missing),
+                        ", ".join(d.get("name", d["bus_id"]) for d in missing),
+                    )
 
-                reattached = []
-
-                for dev in missing:
+                for dev in retry_now:
                     bus_id = dev.get("bus_id", "")
                     name = dev.get("name", bus_id)
                     device_key = f"{dev.get('server', '')}:{bus_id}"
 
-                    # Notify (with cooldown)
-                    if not is_on_cooldown(device_key):
+                    # Notify once per outage (and not within the cooldown)
+                    if recovery_failures(device_key) == 0 and not is_on_cooldown(
+                        device_key
+                    ):
                         recovery_detail = (
                             "Attempting reattach..."
                             if reattach_retries > 0
@@ -121,6 +170,7 @@ def main() -> int:
                     ok = attempt_reattach(dev, reattach_retries, logger)
                     if ok:
                         reattached.append(dev)
+                        clear_recovery_state(device_key)
                         send_ha_notification(
                             "USB/IP: Device Recovered",
                             f"{name} ({bus_id}) was successfully reattached.",
@@ -190,14 +240,24 @@ def main() -> int:
                                     bypass_type_filter=True,
                                 )
                     elif ok is False:
-                        if not is_on_cooldown(f"fail:{device_key}"):
+                        if record_recovery_failure(device_key):
+                            logger.error(
+                                "%s (%s) is still not attached. Retrying every %ds.",
+                                name, bus_id, RECOVERY_SLOW_INTERVAL_SECONDS,
+                            )
+                            write_event(
+                                "reattach_giveup",
+                                f"{name} still not attached, retrying slowly",
+                                device=name,
+                                server=dev.get("server", ""),
+                            )
                             send_ha_notification(
                                 "USB/IP: Reattach Failed",
-                                f"Could not reattach {name} ({bus_id}) after "
-                                f"{reattach_retries} attempts. Manual intervention required.",
+                                f"Could not reattach {name} ({bus_id}). Retrying "
+                                f"every {RECOVERY_SLOW_INTERVAL_SECONDS}s. "
+                                "Manual intervention may be required.",
                                 notification_type="reattach_failed",
                             )
-                            set_cooldown(f"fail:{device_key}")
 
                 # Run post-recovery hooks before any optional app restarts.
                 if reattached and post_reattach_actions:
@@ -205,8 +265,9 @@ def main() -> int:
                     run_post_reattach_actions(post_reattach_actions, logger)
 
                 # Restart the dependent apps using a reattached device
+                # A device the server does not offer yet is still a known name.
                 apps_to_restart = select_apps_to_restart(
-                    dependent_apps, reattached, manifest, logger
+                    dependent_apps, reattached, manifest + unresolved, logger
                 )
                 if apps_to_restart:
                     if restart_retries > 0:
@@ -221,6 +282,8 @@ def main() -> int:
                 bus_id = dev.get("bus_id", "")
                 name = dev.get("name", bus_id)
                 device_key = f"{dev.get('server', '')}:{bus_id}"
+                if dev not in missing:
+                    clear_recovery_state(device_key)
                 flap_clear = evaluate_flapping_clear(device_key)
                 if flap_clear:
                     write_event(
@@ -247,9 +310,21 @@ def main() -> int:
                         notification_type="flap_warning",
                     )
 
-            # Check dependent app health regardless of device status
+            # Check dependent app health regardless of device status. An app
+            # whose own device is not attached is not restarted.
+            still_missing = [d for d in missing if d not in reattached]
+            apps_given_up = []
             if dependent_apps:
-                check_dependent_app_health(dependent_apps, restart_retries, logger)
+                apps_given_up = check_dependent_app_health(
+                    dependent_apps,
+                    restart_retries,
+                    logger,
+                    unavailable_devices={
+                        d.get("name", "") for d in still_missing + unresolved
+                    },
+                )
+
+            publish_status(still_missing, unresolved, apps_given_up)
 
         except (SystemExit, KeyboardInterrupt):
             logger.info("Monitor service shutting down.")

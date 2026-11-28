@@ -27,6 +27,15 @@ FLAP_WINDOW_SECONDS = 600
 FLAP_WARNING_THRESHOLD = 3
 FLAP_CRITICAL_THRESHOLD = 5
 FLAP_CLEAR_STABLE_SECONDS = 900
+# Recovery pacing: a device that stays lost, or an app that keeps crashing, is
+# retried every monitor cycle only this often, then slowly (device) or not at
+# all until it has run stable again (app).
+RECOVERY_FAST_CYCLES = 3
+RECOVERY_SLOW_INTERVAL_SECONDS = 300
+APP_STABLE_SECONDS = 300
+# Time the server gets to offer a device again after its port was detached.
+LEFTOVER_RELEASE_SECONDS = 3
+STATUS_ENTITY_ID = "binary_sensor.usbip_client_problem"
 POST_REATTACH_ACTION_METHODS = frozenset({"GET", "POST"})
 POST_REATTACH_ACTION_TIMEOUT_SECONDS = 3
 

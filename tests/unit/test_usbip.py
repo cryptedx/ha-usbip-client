@@ -427,3 +427,48 @@ class TestCleanupTempFiles:
     def test_missing_files_no_error(self, mocker):
         mocker.patch("usbip_lib.usbip.DEVICE_MANIFEST_FILE", "/nonexistent/c")
         cleanup_temp_files()  # Should not raise
+
+
+class TestDetachLeftoverPorts:
+    """Ports left attached by a container that was stopped without cleanup."""
+
+    def test_detaches_when_ports_are_in_use(self, mocker):
+        from usbip_lib.usbip import detach_leftover_ports
+
+        mocker.patch(
+            "usbip_lib.usbip.parse_usbip_port",
+            return_value=[{"port": 0}, {"port": 1}],
+        )
+        remount = mocker.patch("usbip_lib.usbip.remount_sysfs")
+        detach = mocker.patch("usbip_lib.usbip.detach_all", return_value=(2, 0))
+
+        assert detach_leftover_ports() == 2
+        remount.assert_called_once_with()
+        detach.assert_called_once_with()
+
+    def test_does_nothing_on_a_clean_start(self, mocker):
+        from usbip_lib.usbip import detach_leftover_ports
+
+        mocker.patch("usbip_lib.usbip.parse_usbip_port", return_value=[])
+        remount = mocker.patch("usbip_lib.usbip.remount_sysfs")
+        detach = mocker.patch("usbip_lib.usbip.detach_all")
+
+        assert detach_leftover_ports() == 0
+        remount.assert_not_called()
+        detach.assert_not_called()
+
+    def test_port_without_record_counts_as_leftover(self):
+        # A new container has no /var/run/vhci_hcd record for old ports.
+        from usbip_lib.usbip import _parse_usbip_port_output
+
+        out = (
+            "Imported USB devices\n====================\n"
+            "Port 01: <Port in Use> at Full Speed(12Mbps)\n"
+            "       Silicon Labs : CP210x UART Bridge (10c4:ea60)\n"
+            "       2-2 -> unknown host, remote port and remote busid\n"
+            "           -> remote bus/dev 001/009\n"
+        )
+        ports = _parse_usbip_port_output(out)
+        assert [(p["port"], p["server"], p["device_id"]) for p in ports] == [
+            (1, "", "10c4:ea60")
+        ]

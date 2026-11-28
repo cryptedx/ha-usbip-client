@@ -7,13 +7,16 @@ JSON manifest for the usbip service to consume.
 """
 
 import sys
+import time
 
 from usbip_lib.config import get_app_config
 from usbip_lib.config import get_unique_servers
+from usbip_lib.constants import LEFTOVER_RELEASE_SECONDS
 from usbip_lib.events import write_event
 from usbip_lib.logging_setup import setup_logging
 from usbip_lib.usbip import (
     build_device_manifest,
+    detach_leftover_ports,
     discover_devices,
     write_device_manifest,
 )
@@ -42,6 +45,10 @@ def main() -> int:
         return 1
 
     logger.info("Attach delay between devices: %ds", attach_delay)
+
+    # Start from a known state: nothing attached, every device on offer.
+    if detach_leftover_ports():
+        time.sleep(LEFTOVER_RELEASE_SECONDS)
 
     # Collect unique server addresses
     servers = get_unique_servers(config)

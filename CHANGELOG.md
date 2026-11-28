@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.9] - 2026-11-28
+
+### Added
+
+- Entity `binary_sensor.usbip_client_problem`: `on` while a configured device is not attached or the monitor stopped restarting a dependent app. The attributes name the devices and apps. Use it as a trigger for your own alerts.
+
+### Fixed
+
+- **Device the server does not offer at startup**: A device configured by device ID that the server did not list when the app started was dropped and never looked for again. The monitor now keeps asking the server and attaches the device once it is offered. Typical cause: the server still holds the device for a dead connection.
+- **Ports left attached by a previous run**: If the app was stopped before it could detach its devices, the next start found them attached, the server listed none of them, and the app ran without monitoring any device. The app now detaches such ports before it looks for devices.
+- **Endless app restarts**: A dependent app in `error` or `stopped` state was restarted every monitor cycle without limit. It is now restarted in at most 3 cycles; the count starts over once the app has run for 5 minutes or one of its devices was reattached.
+- **Pointless app restarts**: A dependent app with a `devices` list is no longer restarted while one of those devices is not attached. It restarts when the device is back. The reattach of another device does not restart it either.
+
+### Changed
+
+- A device that stays lost is retried in 3 monitor cycles, then every 5 minutes. The `Device Lost` and `Reattach Failed` notifications are sent once per outage instead of every 5 minutes.
+
 ## [1.0.8] - 2026-11-04
 
 ### Changed

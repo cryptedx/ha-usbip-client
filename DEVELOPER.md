@@ -100,7 +100,7 @@ Release flow is tag-driven:
 ./scripts/release.py 0.5.1-beta.1 --push
 ```
 
-1. GitHub Actions workflow `.github/workflows/release.yml` creates the GitHub release from the pushed tag and publishes the matching section from `CHANGELOG.md` as the release notes.
+1. The maintainer's development repository publishes the tag to GitHub. Once a day, or right away when started by hand, its publish workflow copies the newest `v*` tag without development-only files and creates the GitHub release. The release notes are the matching section of `CHANGELOG.md`, so they only cover the tagged version.
 
 The helper validates that the committed repository state already matches the requested version, then creates the tag and optionally pushes branch plus tag.
 
@@ -139,12 +139,29 @@ When validating inside Home Assistant:
 
 ### Runtime validation runbook (HA CLI)
 
-Use the current `ha apps` commands (legacy addon command variants are deprecated):
+Use the current `ha apps` commands (legacy addon command variants are deprecated). After copying the changes into the local app folder, reload the store:
+
+```bash
+ha store reload
+```
+
+Install a new version from `config.yaml` with `update`. `rebuild` refuses a version change:
+
+```bash
+ha apps update local_ha_usbip_client
+```
+
+Rebuild the same version after changing files:
 
 ```bash
 ha apps stop local_ha_usbip_client
 ha apps rebuild local_ha_usbip_client
 ha apps start local_ha_usbip_client
+```
+
+Then check the state and the logs:
+
+```bash
 ha apps info local_ha_usbip_client | grep '^state:'
 ha apps logs local_ha_usbip_client --follow
 ```

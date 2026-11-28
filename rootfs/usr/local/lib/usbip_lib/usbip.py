@@ -416,6 +416,29 @@ def detach_all() -> tuple[int, int]:
     return detached, failed
 
 
+def detach_leftover_ports() -> int:
+    """Detach ports a previous instance of the app left attached.
+
+    A container that was stopped before its cleanup ran leaves its ports
+    attached in the host kernel. The server then lists none of those devices,
+    so discovery finds nothing, and the new container has no record of where
+    the ports came from. Detaching them lets startup begin from a known state.
+
+    Returns:
+        Number of ports that were in use.
+    """
+    leftover = parse_usbip_port()
+    if not leftover:
+        return 0
+    logger.warning(
+        "%d port(s) still attached from a previous run; detaching them.",
+        len(leftover),
+    )
+    remount_sysfs()
+    detach_all()
+    return len(leftover)
+
+
 # ---------------------------------------------------------------------------
 # Manifest (replaces generated mount_devices script)
 # ---------------------------------------------------------------------------
@@ -430,7 +453,9 @@ def build_device_manifest(config: dict, discovery_data: list[dict]) -> list[dict
         discovery_data: List of discovered devices from :func:`discover_devices`.
 
     Returns:
-        List of dicts with keys: server, bus_id, name, delay, retries.
+        List of dicts with keys: server, bus_id, name, configured_as, delay,
+        retries. A device ID the server does not offer is left out; the monitor
+        finds it again with ``find_unresolved_devices``.
     """
     default_server = config.get("usbipd_server_address", "")
     attach_delay = config.get("attach_delay", DEFAULT_ATTACH_DELAY)
@@ -483,6 +508,7 @@ def build_device_manifest(config: dict, discovery_data: list[dict]) -> list[dict
                 "server": server,
                 "bus_id": bus_id,
                 "name": name,
+                "configured_as": dev_or_bus,
                 "delay": attach_delay,
                 "retries": DEFAULT_ATTACH_RETRIES,
             }

@@ -8,8 +8,9 @@ import logging
 import time
 import urllib.request
 
-from .config import get_app_state, get_unique_servers, restart_app, send_ha_notification
+from .config import get_app_state, restart_app, send_ha_notification, set_ha_state
 from .constants import (
+    APP_STABLE_SECONDS,
     COOLDOWN_SECONDS,
     FLAP_CLEAR_STABLE_SECONDS,
     FLAP_CRITICAL_THRESHOLD,
@@ -17,6 +18,9 @@ from .constants import (
     FLAP_WINDOW_SECONDS,
     POST_REATTACH_ACTION_METHODS,
     POST_REATTACH_ACTION_TIMEOUT_SECONDS,
+    RECOVERY_FAST_CYCLES,
+    RECOVERY_SLOW_INTERVAL_SECONDS,
+    STATUS_ENTITY_ID,
 )
 from .events import write_event
 from .usbip import (
@@ -39,6 +43,17 @@ _app_health_prev: dict[str, str] = {}
 # Track the last concrete automatic restart outcome per app so result changes
 # are reported without repeating identical results on every monitor cycle.
 _app_restart_outcome_prev: dict[str, bool] = {}
+
+# Health-check restarts per app since it last ran stable, the time it was first
+# seen started again, the apps the monitor stopped restarting, and the devices
+# an app is waiting for.
+_app_restart_counts: dict[str, int] = {}
+_app_started_since: dict[str, float] = {}
+_app_gave_up: set[str] = set()
+_app_blocked_prev: dict[str, list[str]] = {}
+
+# Per-device recovery pacing: device_key -> {"failures": int, "next_try": float}
+_recovery_state: dict[str, dict] = {}
 
 # Supervisor app states that should trigger an auto-restart attempt while the
 # app is configured as a dependent app. ``unknown`` is intentionally excluded
@@ -72,6 +87,51 @@ def clear_app_health_state() -> None:
     """Reset dependent app health state cache (useful for testing)."""
     _app_health_prev.clear()
     _app_restart_outcome_prev.clear()
+    _app_restart_counts.clear()
+    _app_started_since.clear()
+    _app_gave_up.clear()
+    _app_blocked_prev.clear()
+
+
+def recovery_due(device_key: str, now: float | None = None) -> bool:
+    """Whether a lost device may be tried again in this monitor cycle."""
+    state = _recovery_state.get(device_key)
+    if not state:
+        return True
+    now_ts = time.monotonic() if now is None else now
+    return now_ts >= state["next_try"]
+
+
+def record_recovery_failure(device_key: str, now: float | None = None) -> bool:
+    """Count a failed recovery cycle for a device.
+
+    The first ``RECOVERY_FAST_CYCLES`` failures are retried on the next monitor
+    cycle; after that the device is retried every
+    ``RECOVERY_SLOW_INTERVAL_SECONDS``.
+
+    Returns:
+        True on the failure that switches the device to slow retries.
+    """
+    now_ts = time.monotonic() if now is None else now
+    state = _recovery_state.setdefault(device_key, {"failures": 0, "next_try": 0.0})
+    state["failures"] += 1
+    if state["failures"] < RECOVERY_FAST_CYCLES:
+        return False
+    state["next_try"] = now_ts + RECOVERY_SLOW_INTERVAL_SECONDS
+    return state["failures"] == RECOVERY_FAST_CYCLES
+
+
+def recovery_failures(device_key: str) -> int:
+    """Number of failed recovery cycles since the device was last attached."""
+    return _recovery_state.get(device_key, {}).get("failures", 0)
+
+
+def clear_recovery_state(device_key: str | None = None) -> None:
+    """Forget the recovery pacing of one device, or of all devices."""
+    if device_key is None:
+        _recovery_state.clear()
+    else:
+        _recovery_state.pop(device_key, None)
 
 
 def record_flapping_recovery(device_key: str, now: float | None = None) -> dict | None:
@@ -230,21 +290,114 @@ def attempt_reattach(device: dict, retries: int, logger: logging.Logger) -> bool
     return ok
 
 
-def refresh_device_manifest(config: dict, logger: logging.Logger) -> list[dict]:
-    """Rediscover configured USB/IP devices and persist a fresh manifest."""
-    servers = sorted(get_unique_servers(config))
-    if not servers:
-        logger.debug("No USB/IP servers configured; cannot rebuild device manifest.")
-        return []
+def unresolved_device_key(device: dict) -> str:
+    """Recovery key of a configured device that has no bus ID yet."""
+    return f"{device['server']}:{device['device_or_bus_id']}"
 
+
+def find_unresolved_devices(config: dict, manifest: list[dict]) -> list[dict]:
+    """Find configured devices that are missing from the manifest.
+
+    A device configured by device ID gets a manifest entry only while the server
+    offers it. A server that still holds the device for a dead connection does
+    not offer it, so the device never reaches the manifest and
+    ``find_missing_devices`` cannot see it.
+
+    Returns:
+        List of dicts with keys: name, server, device_or_bus_id.
+    """
+    default_server = config.get("usbipd_server_address", "")
+    resolved = {
+        (dev.get("server", ""), dev.get("configured_as", "")) for dev in manifest
+    }
+
+    unresolved = []
+    for i, dev in enumerate(config.get("devices", [])):
+        if not isinstance(dev, dict):
+            continue
+        dev_or_bus = dev.get("device_or_bus_id", "")
+        server = dev.get("server") or default_server
+        if not dev_or_bus or not server or (server, dev_or_bus) in resolved:
+            continue
+        unresolved.append(
+            {
+                "name": dev.get("name", f"Device {i}"),
+                "server": server,
+                "device_or_bus_id": dev_or_bus,
+            }
+        )
+    return unresolved
+
+
+def resolve_unresolved_devices(
+    config: dict, manifest: list[dict], unresolved: list[dict], logger: logging.Logger
+) -> list[dict]:
+    """Ask the servers again for devices that are missing from the manifest.
+
+    Entries already in the manifest stay: a server lists only the devices it
+    can still export, so attached devices are absent from a fresh discovery.
+
+    Returns:
+        The manifest, extended by the devices the servers offer again.
+    """
+    wanted = {(dev["server"], dev["device_or_bus_id"]) for dev in unresolved}
+    servers = sorted({dev["server"] for dev in unresolved})
     discovery_data = discover_devices(servers)
-    manifest = build_device_manifest(config, discovery_data)
+
+    # Resolve only the unresolved devices, so the log does not report the
+    # attached ones as "not found on server".
+    default_server = config.get("usbipd_server_address", "")
+    wanted_config = {
+        **config,
+        "devices": [
+            dev
+            for dev in config.get("devices", [])
+            if isinstance(dev, dict)
+            and (dev.get("server") or default_server, dev.get("device_or_bus_id", ""))
+            in wanted
+        ],
+    }
+    known = {(dev.get("server", ""), dev.get("bus_id", "")) for dev in manifest}
+    added = [
+        entry
+        for entry in build_device_manifest(wanted_config, discovery_data)
+        if (entry["server"], entry["bus_id"]) not in known
+    ]
+
+    if not added:
+        return manifest
+
+    manifest = manifest + added
     write_device_manifest(manifest)
-    if manifest:
-        logger.info("Rebuilt device manifest with %d device(s).", len(manifest))
-    else:
-        logger.debug("Device rediscovery found no configured devices.")
+    logger.info(
+        "Server offers %s again; added to the device manifest.",
+        ", ".join(entry["name"] for entry in added),
+    )
     return manifest
+
+
+def publish_status(
+    missing: list[dict], unresolved: list[dict], apps_given_up: list[str]
+) -> bool:
+    """Publish the monitor result as a problem sensor in Home Assistant.
+
+    The sensor is ``on`` while a configured device is not attached or the
+    monitor stopped restarting a dependent app.
+    """
+    missing_names = [dev.get("name", dev.get("bus_id", "")) for dev in missing]
+    unresolved_names = [dev["name"] for dev in unresolved]
+    problem = bool(missing_names or unresolved_names or apps_given_up)
+    return set_ha_state(
+        STATUS_ENTITY_ID,
+        "on" if problem else "off",
+        {
+            "friendly_name": "USB/IP Client problem",
+            "device_class": "problem",
+            "devices_not_attached": missing_names,
+            "devices_not_offered_by_server": unresolved_names,
+            "apps_not_restarted": apps_given_up,
+        },
+    )
 
 
 def select_apps_to_restart(
@@ -321,6 +474,9 @@ def restart_dependent_apps(
         name = app.get("name", slug)
         if not slug:
             continue
+        # The device is back, so the app gets a fresh restart budget.
+        _app_restart_counts.pop(slug, None)
+        _app_gave_up.discard(slug)
         _retry_restart(
             slug=slug,
             name=name,
@@ -474,16 +630,42 @@ def _retry_restart(
     return False
 
 
+def _blocked_by_devices(app: dict, unavailable_devices: set[str]) -> list[str]:
+    """Names of the app's own devices that are not attached right now."""
+    wanted = app.get("devices")
+    if not wanted or not isinstance(wanted, list):
+        return []
+    return sorted(unavailable_devices.intersection(wanted))
+
+
 def check_dependent_app_health(
-    dependent_apps: list[dict], restart_retries: int, logger: logging.Logger
-) -> None:
+    dependent_apps: list[dict],
+    restart_retries: int,
+    logger: logging.Logger,
+    unavailable_devices: set[str] | None = None,
+    now: float | None = None,
+) -> list[str]:
     """Check health of dependent apps and notify on state changes.
 
+    An unhealthy app is restarted in at most ``RECOVERY_FAST_CYCLES`` monitor
+    cycles; the count starts over once the app has run for ``APP_STABLE_SECONDS`` or one of its
+    devices was reattached. An app whose ``devices`` list names a device that is
+    not attached is left alone: restarting it cannot bring the device back.
+
     Args:
-        dependent_apps: List of dicts with 'name' and 'slug' keys.
+        dependent_apps: List of dicts with 'name', 'slug' and optional 'devices'.
         restart_retries: Max restart attempts per app.
         logger: Logger instance.
+        unavailable_devices: Names of configured devices that are not attached.
+        now: Optional monotonic timestamp override for tests.
+
+    Returns:
+        Names of the apps the monitor stopped restarting.
     """
+    unavailable = unavailable_devices or set()
+    now_ts = time.monotonic() if now is None else now
+    given_up = []
+
     for app in dependent_apps:
         slug = app.get("slug", "")
         name = app.get("name", slug)
@@ -495,6 +677,15 @@ def check_dependent_app_health(
 
         if state == "started":
             _app_restart_outcome_prev.pop(slug, None)
+            _app_blocked_prev.pop(slug, None)
+            since = _app_started_since.setdefault(slug, now_ts)
+            if now_ts - since >= APP_STABLE_SECONDS:
+                _app_restart_counts.pop(slug, None)
+                _app_gave_up.discard(slug)
+        elif state != "unknown":
+            # ``unknown`` means the state could not be read; it does not end a
+            # stable run.
+            _app_started_since.pop(slug, None)
 
         if state != "started" and prev == "started":
             logger.warning("Dependent app %s (%s) is %s", name, slug, state)
@@ -512,34 +703,81 @@ def check_dependent_app_health(
         # that an app which stays unhealthy after a failed/no-op restart will
         # be retried on the next monitor pass. Notification/event emission
         # above stays transition-based to avoid log/notification spam.
-        if state in RESTARTABLE_APP_STATES:
-            if restart_retries > 0:
+        if state in RESTARTABLE_APP_STATES and restart_retries > 0:
+            blocked = _blocked_by_devices(app, unavailable)
+            attempts = _app_restart_counts.get(slug, 0)
+            if blocked:
+                if _app_blocked_prev.get(slug) != blocked:
+                    logger.warning(
+                        "Not restarting %s (%s): %s not attached.",
+                        name,
+                        slug,
+                        ", ".join(blocked),
+                    )
+                    write_event(
+                        "app_restart_skipped",
+                        f"{name} waits for {', '.join(blocked)}",
+                        device=name,
+                    )
+                _app_blocked_prev[slug] = blocked
+            elif attempts >= RECOVERY_FAST_CYCLES:
+                if slug not in _app_gave_up:
+                    _app_gave_up.add(slug)
+                    logger.error(
+                        "%s (%s) is still %s after %d automatic restarts; "
+                        "not restarting it again until it has run for %ds.",
+                        name,
+                        slug,
+                        state,
+                        attempts,
+                        APP_STABLE_SECONDS,
+                    )
+                    write_event(
+                        "app_restart_giveup",
+                        f"{name} still {state} after {attempts} restarts",
+                        device=name,
+                    )
+                    send_ha_notification(
+                        "USB/IP: App Restart Given Up",
+                        f"{name} ({slug}) is still {state} after {attempts} "
+                        "automatic restarts. Manual intervention required.",
+                        notification_type="app_restart_failed",
+                    )
+            else:
+                _app_blocked_prev.pop(slug, None)
                 logger.info(
-                    "Attempting to restart unhealthy app %s (%s) — current state: %s",
+                    "Attempting to restart unhealthy app %s (%s) — current state: "
+                    "%s, automatic restart %d/%d",
                     name,
                     slug,
                     state,
+                    attempts + 1,
+                    RECOVERY_FAST_CYCLES,
                 )
-            restart_result = _retry_restart(
-                slug=slug,
-                name=name,
-                restart_retries=restart_retries,
-                logger=logger,
-                success_reason=f"due to {state} state.",
-                report_result=False,
-            )
-            if (
-                restart_result is not None
-                and _app_restart_outcome_prev.get(slug) != restart_result
-            ):
-                _report_restart_result(
-                    ok=restart_result,
+                restart_result = _retry_restart(
                     slug=slug,
                     name=name,
                     restart_retries=restart_retries,
+                    logger=logger,
                     success_reason=f"due to {state} state.",
+                    report_result=False,
                 )
-            if restart_result is not None:
-                _app_restart_outcome_prev[slug] = restart_result
+                # A restart the Supervisor refused did not happen and does
+                # not use up the budget.
+                if restart_result:
+                    _app_restart_counts[slug] = attempts + 1
+                if _app_restart_outcome_prev.get(slug) != restart_result:
+                    _report_restart_result(
+                        ok=bool(restart_result),
+                        slug=slug,
+                        name=name,
+                        restart_retries=restart_retries,
+                        success_reason=f"due to {state} state.",
+                    )
+                _app_restart_outcome_prev[slug] = bool(restart_result)
 
+        if slug in _app_gave_up:
+            given_up.append(name)
         _app_health_prev[slug] = state
+
+    return given_up

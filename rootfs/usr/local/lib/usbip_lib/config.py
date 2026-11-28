@@ -321,6 +321,31 @@ def send_ha_notification(
     )
 
 
+def set_ha_state(
+    entity_id: str,
+    state: str,
+    attributes: dict,
+    token: str = SUPERVISOR_TOKEN,
+    base_url: str = SUPERVISOR_URL,
+) -> bool:
+    """Set the state of an entity in Home Assistant through the Core API.
+
+    The entity has no registry entry and is gone after a Home Assistant
+    restart, so callers publish it repeatedly.
+
+    Returns:
+        True if Home Assistant accepted the state.
+    """
+    resp = supervisor_request(
+        "POST",
+        f"/core/api/states/{entity_id}",
+        {"state": state, "attributes": attributes},
+        token=token,
+        base_url=base_url,
+    )
+    return resp.get("entity_id") == entity_id
+
+
 # ---------------------------------------------------------------------------
 # App management (dependent containers)
 # ---------------------------------------------------------------------------
