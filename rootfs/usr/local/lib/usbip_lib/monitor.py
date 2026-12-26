@@ -27,6 +27,9 @@ from .usbip import (
     attach_device,
     build_device_manifest,
     discover_devices,
+    is_device_id,
+    parse_usbip_list,
+    resolve_device_id_to_bus_id,
     write_device_manifest,
 )
 
@@ -138,7 +141,7 @@ def record_flapping_recovery(device_key: str, now: float | None = None) -> dict 
     """Record a successful recovery and evaluate flapping escalation.
 
     Args:
-        device_key: Unique key for a device (typically server:bus_id).
+        device_key: Unique key for a device, see ``manifest_device_key``.
         now: Optional monotonic timestamp override for tests.
 
     Returns:
@@ -187,7 +190,7 @@ def evaluate_flapping_clear(device_key: str, now: float | None = None) -> dict |
     """Evaluate whether a flapping warning should be cleared due to stability.
 
     Args:
-        device_key: Unique key for a device (typically server:bus_id).
+        device_key: Unique key for a device, see ``manifest_device_key``.
         now: Optional monotonic timestamp override for tests.
 
     Returns:
@@ -218,11 +221,24 @@ def evaluate_flapping_clear(device_key: str, now: float | None = None) -> dict |
     }
 
 
+def manifest_device_key(device: dict) -> str:
+    """Recovery and flapping key of a manifest entry.
+
+    It uses the configured ID, not the bus ID: a device configured by device ID
+    keeps its key when it moves to another port of the server.
+    """
+    return (
+        f"{device.get('server', '')}:"
+        f"{device.get('configured_as') or device.get('bus_id', '')}"
+    )
+
+
 def find_missing_devices(manifest: list[dict], attached: list[dict]) -> list[dict]:
     """Compare manifest against currently attached devices.
 
     Returns list of manifest entries that are NOT found in attached devices.
-    Matching is done by server + bus_id.
+    Matching is done by server + bus_id. A device configured by device ID is
+    also missing while a device with another ID is attached from its port.
 
     Args:
         manifest: List of device dicts from the device manifest.
@@ -231,28 +247,89 @@ def find_missing_devices(manifest: list[dict], attached: list[dict]) -> list[dic
     Returns:
         List of manifest entries not found in attached devices.
     """
-    attached_set = set()
+    attached_ids = {}
     for d in attached:
         server = d.get("server", "")
         remote_busid = d.get("remote_busid", "")
         if server and remote_busid:
-            attached_set.add((server, remote_busid))
+            attached_ids[(server, remote_busid)] = d.get("device_id", "")
 
     missing = []
     for dev in manifest:
         key = (dev.get("server", ""), dev.get("bus_id", ""))
-        if key not in attached_set:
+        wanted_id = dev.get("configured_as", "")
+        attached_id = attached_ids.get(key)
+        if attached_id is None or (
+            attached_id
+            and is_device_id(wanted_id)
+            and attached_id.lower() != wanted_id.lower()
+        ):
             missing.append(dev)
     return missing
 
 
-def attempt_reattach(device: dict, retries: int, logger: logging.Logger) -> bool | None:
-    """Try to reattach a lost device.
+def _locate_device(device: dict, manifest: list[dict], logger: logging.Logger) -> bool:
+    """Look up at which port the server offers a device configured by device ID.
+
+    If the device moved, its bus ID is updated in *device* and in the manifest
+    file.
+
+    Returns:
+        True if the device can be attached at its bus ID. False if the server
+        does not offer it: whatever sits at the known port may be another device.
+    """
+    device_id = device.get("configured_as", "")
+    if not is_device_id(device_id):
+        return True
+
+    server = device["server"]
+    old_bus_id = device["bus_id"]
+    offered = parse_usbip_list(server)
+    if any(d["busid"] == old_bus_id and d["device_id"] == device_id for d in offered):
+        return True
+
+    # A port configured by bus ID belongs to that entry, whatever is in it.
+    reserved = {
+        d.get("bus_id")
+        for d in manifest
+        if d.get("server") == server and not is_device_id(d.get("configured_as", ""))
+    }
+    new_bus_id = resolve_device_id_to_bus_id(
+        server, device_id, [d for d in offered if d["busid"] not in reserved]
+    )
+    if not new_bus_id:
+        logger.warning(
+            "Server %s does not offer %s (%s).",
+            server,
+            device.get("name", device_id),
+            device_id,
+        )
+        return False
+
+    logger.info(
+        "%s (%s) moved from %s to %s on %s",
+        device.get("name", device_id),
+        device_id,
+        old_bus_id,
+        new_bus_id,
+        server,
+    )
+    device["bus_id"] = new_bus_id
+    write_device_manifest(manifest)
+    return True
+
+
+def attempt_reattach(
+    device: dict, retries: int, logger: logging.Logger, manifest: list[dict]
+) -> bool | None:
+    """Try to reattach a lost device, also at another port of the server.
 
     Args:
-        device: Manifest entry dict with server, bus_id, name, delay.
+        device: Entry of *manifest* with server, bus_id, name, delay. Its bus_id
+            is updated if the device moved.
         retries: Max number of attach retries.
         logger: Logger instance.
+        manifest: All expected devices.
 
     Returns:
         True if reattach succeeded, False if it failed, or None if disabled.
@@ -261,14 +338,15 @@ def attempt_reattach(device: dict, retries: int, logger: logging.Logger) -> bool
         return None
 
     server = device["server"]
-    bus_id = device["bus_id"]
-    name = device.get("name", bus_id)
+    name = device.get("name", device["bus_id"])
     delay = device.get("delay", 2)
+    offered = _locate_device(device, manifest, logger)
+    bus_id = device["bus_id"]
 
     logger.info("Attempting reattach of %s (%s) from %s", name, bus_id, server)
     write_event("reattach_attempt", f"Reattaching {name}", device=name, server=server)
 
-    ok = attach_device(
+    ok = offered and attach_device(
         server=server,
         bus_id=bus_id,
         device_name=name,
@@ -280,9 +358,7 @@ def attempt_reattach(device: dict, retries: int, logger: logging.Logger) -> bool
         logger.info("Successfully reattached %s (%s)", name, bus_id)
         write_event("reattach_ok", f"Reattached {name}", device=name, server=server)
     else:
-        logger.error(
-            "Failed to reattach %s (%s) after %d retries", name, bus_id, retries
-        )
+        logger.error("Failed to reattach %s (%s)", name, bus_id)
         write_event(
             "reattach_fail", f"Reattach failed for {name}", device=name, server=server
         )
@@ -357,7 +433,13 @@ def resolve_unresolved_devices(
             in wanted
         ],
     }
-    known = {(dev.get("server", ""), dev.get("bus_id", "")) for dev in manifest}
+    # The bus ID of an entry configured by device ID may be out of date, so it
+    # does not keep another device from that port.
+    known = {
+        (dev.get("server", ""), dev.get("bus_id", ""))
+        for dev in manifest
+        if not is_device_id(dev.get("configured_as", ""))
+    }
     added = [
         entry
         for entry in build_device_manifest(wanted_config, discovery_data)

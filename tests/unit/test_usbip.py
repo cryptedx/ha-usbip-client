@@ -96,6 +96,14 @@ class TestParseUsbipPort:
         result = _parse_usbip_port_output("")
         assert result == []
 
+    def test_host_and_port_are_not_taken_for_a_device_id(self):
+        out = (
+            "Port 00: <Port in Use> at Full Speed(12Mbps)\n"
+            "       unknown vendor : unknown product (10c4:ea60)\n"
+            "       2-1 -> usbip://cafe:3240/1-1.3\n"
+        )
+        assert _parse_usbip_port_output(out)[0]["device_id"] == "10c4:ea60"
+
 
 class TestParseUsbipList:
     def test_multiple_devices(self):

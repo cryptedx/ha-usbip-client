@@ -70,7 +70,7 @@ For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
 - **Recommended for dependent apps**: Let USB/IP Client manage dependent apps and disable **Start on boot** and **Watchdog** for each of them in Home Assistant.
 - **devices**: Device list containing:
   - **name**: Display name.
-  - **device_or_bus_id**: Bus ID (`1-1.1.3`) or USB device ID (`0658:0200`).
+  - **device_or_bus_id**: Bus ID (`1-1.1.3`) or USB device ID (`0658:0200`). A device ID is found again when the device moves to another port of the server. If the server has several devices with the same device ID, use the bus ID: by device ID the app may attach the other one.
 
 Example:
 

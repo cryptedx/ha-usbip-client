@@ -11,7 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from usbip_lib.monitor import clear_recovery_state
+from usbip_lib.monitor import (
+    clear_cooldowns,
+    clear_flapping_state,
+    clear_recovery_state,
+)
 
 from testdata import (
     SAMPLE_APP_CONFIG,
@@ -266,7 +270,9 @@ class TestMonitorServiceLoop:
             reattach_result=None,
         )
 
-        env["attempt"].assert_called_once_with(env["device"], 0, env["logger"])
+        env["attempt"].assert_called_once_with(
+            env["device"], 0, env["logger"], [env["device"]]
+        )
         lost = [
             call
             for call in env["notify"].call_args_list
@@ -551,3 +557,226 @@ class TestMonitorDeadLink:
 
         env["resolve"].assert_not_called()
         env["status"].assert_called_once_with([], [], [])
+
+
+class FakeUsbipHost:
+    """A USB/IP server plus the local ports, driven through ``run_cmd``."""
+
+    def __init__(self, plugged, attached=()):
+        self.plugged = dict(plugged)  # bus ID -> device ID
+        self.attached = set(attached)  # bus IDs
+        self.reachable = True
+        self.listing_fails = False
+
+    def attached_ids(self):
+        return {bus_id: self.plugged[bus_id] for bus_id in self.attached}
+
+    def run_cmd(self, cmd, timeout=15):
+        if cmd[:2] == ["usbip", "port"]:
+            out = "".join(
+                f"Port {i:02d}: <Port in Use> at Full Speed(12Mbps)\n"
+                f"       unknown vendor : unknown product ({self.plugged[bus_id]})\n"
+                f"       2-1 -> usbip://usbip-host:3240/{bus_id}\n"
+                for i, bus_id in enumerate(sorted(self.attached))
+            )
+            return 0, out, ""
+        if not self.reachable:
+            return 1, "", "connection refused"
+        if cmd[:2] == ["usbip", "list"] and self.listing_fails:
+            return -1, "", "timeout"
+        if cmd[:2] == ["usbip", "list"]:
+            # A server lists only the devices it can still export.
+            return (
+                0,
+                "".join(
+                    f"      {bus_id}: Vendor : Stick ({device_id})\n"
+                    for bus_id, device_id in sorted(self.plugged.items())
+                    if bus_id not in self.attached
+                ),
+                "",
+            )
+        if cmd[:2] == ["usbip", "attach"]:
+            bus_id = cmd[-1]
+            if bus_id in self.plugged and bus_id not in self.attached:
+                self.attached.add(bus_id)
+                return 0, "", ""
+            return 1, "", "device not found"
+        return 1, "", "usage"
+
+
+class TestMonitorFindsMovedStick:
+    """A stick configured by device ID turns up at another port of the server."""
+
+    ZIGBEE = "10c4:ea60"
+    ZWAVE = "0658:0200"
+
+    @staticmethod
+    def _entry(name, bus_id, configured_as):
+        return {
+            "server": "usbip-host",
+            "bus_id": bus_id,
+            "name": name,
+            "configured_as": configured_as,
+            "delay": 2,
+            "retries": 3,
+        }
+
+    def _run(self, mocker, tmp_path, host, manifest, *, before_cycle=None):
+        """Run the monitor script for one cycle, plus one per later change."""
+        before_cycle = before_cycle or {}
+        manifest_file = tmp_path / "manifest.json"
+        manifest_file.write_text(json.dumps(manifest))
+        config = {
+            "usbipd_server_address": "usbip-host",
+            "monitor_interval": 30,
+            "reattach_retries": 1,
+            "devices": [
+                {"name": d["name"], "device_or_bus_id": d["configured_as"]}
+                for d in manifest
+            ],
+        }
+        clear_recovery_state()
+        clear_cooldowns()
+        clear_flapping_state()
+        mocker.patch("usbip_lib.usbip.DEVICE_MANIFEST_FILE", str(manifest_file))
+        mocker.patch("usbip_lib.usbip.run_cmd", side_effect=host.run_cmd)
+        mocker.patch("usbip_lib.config.get_app_config", return_value=config)
+        mocker.patch("usbip_lib.logging_setup.setup_logging")
+        mocker.patch("usbip_lib.events.write_event")
+        mocker.patch("usbip_lib.monitor.write_event")
+        self.notify = mocker.patch("usbip_lib.config.send_ha_notification")
+        status = mocker.patch("usbip_lib.monitor.publish_status")
+
+        cycles = 0
+
+        def sleep(seconds):
+            nonlocal cycles
+            if seconds != 30:
+                return
+            cycles += 1
+            if cycles > max(before_cycle, default=1) - 1:
+                raise SystemExit(0)
+            before_cycle.get(cycles + 1, lambda: None)()
+
+        mocker.patch("time.sleep", side_effect=sleep)
+        with pytest.raises(SystemExit):
+            runpy.run_path(str(MONITOR_RUN_PATH))
+
+        missing, unresolved, _ = status.call_args.args
+        return (
+            {d["name"]: d["bus_id"] for d in json.loads(manifest_file.read_text())},
+            [d["name"] for d in missing + unresolved],
+        )
+
+    def test_moved_stick_is_attached_at_its_new_port(self, mocker, tmp_path):
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+
+        ports, problems = self._run(
+            mocker, tmp_path, host, [self._entry("Zigbee", "1-1.4", self.ZIGBEE)]
+        )
+
+        assert host.attached == {"1-1.3"}
+        assert ports == {"Zigbee": "1-1.3"}
+        assert problems == []
+
+    def test_other_device_at_the_old_port_is_not_attached(self, mocker, tmp_path):
+        host = FakeUsbipHost({"1-1.4": "dead:beef"})
+
+        _, problems = self._run(
+            mocker, tmp_path, host, [self._entry("Zigbee", "1-1.4", self.ZIGBEE)]
+        )
+
+        assert host.attached == set()
+        assert problems == ["Zigbee"]
+
+    def test_swapped_sticks_are_both_found(self, mocker, tmp_path):
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE, "1-1.4": self.ZWAVE})
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [
+                self._entry("Zigbee", "1-1.4", self.ZIGBEE),
+                self._entry("Z-Wave", "1-1.3", self.ZWAVE),
+            ],
+        )
+
+        assert ports == {"Zigbee": "1-1.3", "Z-Wave": "1-1.4"}
+        assert host.attached == {"1-1.3", "1-1.4"}
+        assert problems == []
+
+    def test_stick_whose_port_another_one_took_stays_missing(self, mocker, tmp_path):
+        # Zigbee moves to the port of the unplugged Z-Wave stick, which comes
+        # back elsewhere two cycles later.
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+        manifest = [
+            self._entry("Zigbee", "1-1.4", self.ZIGBEE),
+            self._entry("Z-Wave", "1-1.3", self.ZWAVE),
+        ]
+
+        _, problems = self._run(
+            mocker, tmp_path, host, manifest, before_cycle={2: lambda: None}
+        )
+        assert host.attached_ids() == {"1-1.3": self.ZIGBEE}
+        assert problems == ["Z-Wave"]
+        lost = [c for c in self.notify.call_args_list if "Lost" in c.args[0]]
+        assert len(lost) == 2  # one per stick, not one per cycle
+
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            manifest,
+            before_cycle={3: lambda: host.plugged.update({"1-1.5": self.ZWAVE})},
+        )
+        assert ports == {"Zigbee": "1-1.3", "Z-Wave": "1-1.5"}
+        assert problems == []
+
+    def test_stick_configured_by_bus_id_keeps_its_port(self, mocker, tmp_path):
+        # Both sticks have the same device ID; 1-1.3 belongs to the second.
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [
+                self._entry("Zigbee", "1-1.4", self.ZIGBEE),
+                self._entry("Meter", "1-1.3", "1-1.3"),
+            ],
+        )
+
+        assert ports == {"Zigbee": "1-1.4", "Meter": "1-1.3"}
+        assert problems == ["Zigbee"]
+
+    def test_unreachable_server_leaves_the_port_alone(self, mocker, tmp_path):
+        host = FakeUsbipHost({"1-1.4": self.ZIGBEE})
+        host.reachable = False
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [self._entry("Zigbee", "1-1.4", self.ZIGBEE)],
+        )
+
+        assert ports == {"Zigbee": "1-1.4"}
+        assert problems == ["Zigbee"]
+
+    def test_nothing_is_attached_blindly_when_the_listing_fails(self, mocker, tmp_path):
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE, "1-1.4": "dead:beef"})
+        host.listing_fails = True
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [self._entry("Zigbee", "1-1.4", self.ZIGBEE)],
+            before_cycle={2: lambda: setattr(host, "listing_fails", False)},
+        )
+
+        assert host.attached == {"1-1.3"}
+        assert ports == {"Zigbee": "1-1.3"}
+        assert problems == []

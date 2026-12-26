@@ -100,7 +100,7 @@ Release flow is tag-driven:
 ./scripts/release.py 0.5.1-beta.1 --push
 ```
 
-1. The maintainer's development repository publishes the tag to GitHub. Once a day, or right away when started by hand, its publish workflow copies the newest `v*` tag without development-only files and creates the GitHub release. The release notes are the matching section of `CHANGELOG.md`, so they only cover the tagged version.
+1. The maintainer's development repository publishes the tag to GitHub. As soon as the tag is pushed there, its publish workflow copies the tag without development-only files and creates the GitHub release. The release notes are the matching section of `CHANGELOG.md`, so they only cover the tagged version.
 
 The helper validates that the committed repository state already matches the requested version, then creates the tag and optionally pushes branch plus tag.
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.10] - 2026-12-26
+
+### Fixed
+
+- **Device moved to another port of the server**: A device configured by device ID that came back at another port of the server was looked for at its old port until the app was restarted. The monitor now asks the server where the device is and attaches it there. If another device sits at the old port, it is no longer attached in its place. If the server has several devices with the same device ID, configure them by bus ID.
+
 ## [1.0.9] - 2026-11-28
 
 ### Added

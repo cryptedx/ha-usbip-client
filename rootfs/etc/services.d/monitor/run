@@ -28,6 +28,7 @@ from usbip_lib.monitor import (
     find_missing_devices,
     find_unresolved_devices,
     is_on_cooldown,
+    manifest_device_key,
     publish_status,
     record_flapping_recovery,
     record_recovery_failure,
@@ -128,7 +129,7 @@ def main() -> int:
             if missing:
                 retry_now = [
                     d for d in missing
-                    if recovery_due(f"{d.get('server', '')}:{d.get('bus_id', '')}")
+                    if recovery_due(manifest_device_key(d))
                 ]
                 if retry_now:
                     logger.warning(
@@ -140,7 +141,7 @@ def main() -> int:
                 for dev in retry_now:
                     bus_id = dev.get("bus_id", "")
                     name = dev.get("name", bus_id)
-                    device_key = f"{dev.get('server', '')}:{bus_id}"
+                    device_key = manifest_device_key(dev)
 
                     # Notify once per outage (and not within the cooldown)
                     if recovery_failures(device_key) == 0 and not is_on_cooldown(
@@ -167,7 +168,8 @@ def main() -> int:
                         set_cooldown(device_key)
 
                     # Attempt reattach
-                    ok = attempt_reattach(dev, reattach_retries, logger)
+                    ok = attempt_reattach(dev, reattach_retries, logger, manifest)
+                    bus_id = dev.get("bus_id", "")  # the device may have moved
                     if ok:
                         reattached.append(dev)
                         clear_recovery_state(device_key)
@@ -278,11 +280,12 @@ def main() -> int:
             else:
                 logger.debug("All %d expected device(s) are attached.", len(manifest))
 
+            missing_keys = {manifest_device_key(d) for d in missing}
             for dev in manifest:
                 bus_id = dev.get("bus_id", "")
                 name = dev.get("name", bus_id)
-                device_key = f"{dev.get('server', '')}:{bus_id}"
-                if dev not in missing:
+                device_key = manifest_device_key(dev)
+                if device_key not in missing_keys:
                     clear_recovery_state(device_key)
                 flap_clear = evaluate_flapping_clear(device_key)
                 if flap_clear:

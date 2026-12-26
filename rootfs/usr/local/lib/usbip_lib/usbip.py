@@ -83,6 +83,8 @@ def _parse_usbip_port_output(out: str) -> list[dict]:
             if bm:
                 current["server"] = bm.group(1).split(":")[0]
                 current["remote_busid"] = bm.group(2)
+                # "cafe:3240" in the URL is a host and port, not a device ID.
+                continue
             dm = re.search(r"([0-9a-fA-F]{4}:[0-9a-fA-F]{4})", stripped)
             if dm:
                 current["device_id"] = dm.group(1)

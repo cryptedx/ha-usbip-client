@@ -183,6 +183,7 @@ class TestReattachLogic:
             {"name": "Stick", "server": "usbip-host", "bus_id": "1-2"},
             retries=0,
             logger=logger,
+            manifest=[],
         )
 
         assert result is None
@@ -809,6 +810,30 @@ class TestUnresolvedDevices:
         ]
         write.assert_called_once_with(manifest)
         assert find_unresolved_devices(CONFIG_TWO_STICKS, manifest) == []
+
+    def test_resolve_finds_device_at_the_outdated_port_of_another(self, mocker):
+        # The Z-Wave stick is unplugged; the Zigbee stick now sits in its port.
+        mocker.patch(
+            "usbip_lib.monitor.discover_devices",
+            return_value=[
+                {
+                    "server": "192.168.1.44",
+                    "busid": "1-1.2",
+                    "name": "CP210x",
+                    "device_id": "10c4:ea60",
+                }
+            ],
+        )
+        mocker.patch("usbip_lib.monitor.write_device_manifest")
+
+        manifest = resolve_unresolved_devices(
+            CONFIG_TWO_STICKS, MANIFEST_ZWAVE_ONLY, [ZIGBEE_UNRESOLVED], mocker.Mock()
+        )
+
+        assert [(d["name"], d["bus_id"]) for d in manifest] == [
+            ("Z-Wave", "1-1.2"),
+            ("Zigbee", "1-1.2"),
+        ]
 
     def test_resolve_leaves_manifest_alone_while_server_offers_nothing(self, mocker):
         mocker.patch("usbip_lib.monitor.discover_devices", return_value=[])
