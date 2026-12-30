@@ -1833,6 +1833,40 @@ class TestServerPort:
         attach.assert_not_called()
         ping.assert_not_called()
 
+    @pytest.mark.parametrize("server", ["h:0", "h:99999", "h:x"])
+    def test_invalid_port_in_address_is_rejected(self, client, server):
+        responses = [
+            client.get("/api/discover", query_string={"server": server}),
+            client.post("/api/attach", json={"server": server, "busid": "1-1"}),
+        ]
+        for resp in responses:
+            assert resp.status_code == 400
+            assert resp.get_json()["error"] == "port must be between 1 and 65535"
+
+    def test_port_field_wins_over_port_in_address(self, client, mocker):
+        attach = mocker.patch("app.attach_device", return_value=True)
+        discover = mocker.patch("app.parse_usbip_list", return_value=[])
+        data = {"server": "h:4000", "busid": "1-1", "port": 6000}
+
+        client.post("/api/attach", json=data)
+        client.get("/api/discover?server=h:4000&port=6000")
+
+        assert attach.call_args.kwargs["server"] == "h:6000"
+        discover.assert_called_once_with("h:6000")
+
+    def test_unparseable_port_field_is_not_taken_for_empty(self, client):
+        js = client.get("/static/app.js").get_data(as_text=True)
+        result = _run_node(
+            _extract_js_function(js, "readServerPort")
+            + """
+            const read = (value, badInput) =>
+                readServerPort({ value, validity: { badInput } });
+            process.stdout.write(JSON.stringify(
+                [read('', false), read('', true), read('4000', false)]));
+            """
+        )
+        assert result == [None, "invalid", 4000]
+
     @pytest.mark.parametrize("route", ["/api/config", "/api/config/restore"])
     def test_config_with_invalid_port_is_not_saved(self, client, route):
         resp = client.post(route, json={"usbipd_server_port": 70000})
@@ -1944,9 +1978,14 @@ class TestServerPort:
                     "  '.cfg-dev-name': name, '.cfg-dev-id': '1-1',",
                     "  '.cfg-dev-server': '', '.cfg-dev-port': port }[sel]) });",
                     "let serverPort = '';",
+                    "const fields = {",
+                    "  'discover-port': {}, 'attach-port': {}, 'scan-port': {} };",
+                    "const placeholders = () =>",
+                    "  Object.values(fields).map(field => field.placeholder);",
                     "global.document = {",
                     "  querySelectorAll: () => [row('A', ''), row('B', '4000')],",
-                    "  getElementById: id => input(id === 'cfg-server-port' ? serverPort : '1'),",
+                    "  getElementById: id => fields[id]",
+                    "    || input(id === 'cfg-server-port' ? serverPort : '1'),",
                     "};",
                     "let logAutoScroll, currentConfig = null;",
                     "const saved = [];",
@@ -1959,11 +1998,14 @@ class TestServerPort:
                     "}",
                     _extract_js_function(js, "readIntegerConfig"),
                     _extract_js_function(js, "readServerPort"),
+                    _extract_js_function(js, "updatePortPlaceholders"),
                     "async " + _extract_js_function(js, "saveConfig"),
                     "(async () => {",
                     "  await saveConfig();",
-                    "  serverPort = '70000';",
+                    "  saved.push(placeholders());",
+                    "  serverPort = '4000';",
                     "  await saveConfig();",
+                    "  saved.push(placeholders());",
                     "  process.stdout.write(JSON.stringify(saved));",
                     "})();",
                 ]
@@ -1975,4 +2017,6 @@ class TestServerPort:
             {"name": "A", "device_or_bus_id": "1-1"},
             {"name": "B", "device_or_bus_id": "1-1", "port": 4000},
         ]
-        assert saved[1]["usbipd_server_port"] == 70000  # rejected by the API
+        assert saved[1] == [3240] * 3
+        assert saved[2]["usbipd_server_port"] == 4000
+        assert saved[3] == [4000] * 3

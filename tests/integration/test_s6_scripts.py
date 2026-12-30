@@ -782,6 +782,37 @@ class TestMonitorFindsMovedStick:
         assert problems == []
 
 
+class TestInitWithInvalidPorts:
+    INIT_PATH = MONITOR_RUN_PATH.parents[2] / "cont-init.d/init_devices.py"
+
+    @pytest.mark.parametrize("address", ["usbip-host", "usbip-host:70000"])
+    def test_only_the_invalid_servers_are_skipped(self, mocker, address):
+        config = {
+            "usbipd_server_address": address,
+            "devices": [
+                {"name": "A", "device_or_bus_id": "1-1", "server": "other:0"},
+                {"name": "B", "device_or_bus_id": "1-1", "server": "good"},
+            ],
+        }
+        logger = mocker.patch("usbip_lib.logging_setup.setup_logging").return_value
+        mocker.patch("usbip_lib.config.get_app_config", return_value=config)
+        mocker.patch("usbip_lib.usbip.detach_leftover_ports", return_value=0)
+        mocker.patch("usbip_lib.events.write_event")
+        mocker.patch("usbip_lib.usbip.discover_devices", return_value=[])
+        write = mocker.patch("usbip_lib.usbip.write_device_manifest")
+
+        with pytest.raises(SystemExit) as stopped:
+            runpy.run_path(str(self.INIT_PATH))
+
+        assert stopped.value.code == 0
+        assert [d["name"] for d in write.call_args.args[0]] == ["B"]
+        errors = [call.args[1] for call in logger.error.call_args_list]
+        assert any("server of A" in e for e in errors)
+        assert any("usbipd_server_address" in e for e in errors) == (
+            address != "usbip-host"
+        )
+
+
 class TestTwoServersOnOneHost:
     """The same bus ID and device ID on two ports of one host."""
 

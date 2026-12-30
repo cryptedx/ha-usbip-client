@@ -20,6 +20,9 @@ from .constants import (
 
 logger = logging.getLogger("usbip")
 
+# usbip reports a --tcp-port on stderr, ahead of any error.
+_TCP_PORT_INFO = re.compile(r'^usbip: info: using port \d+ \("\d+"\)\n?', re.MULTILINE)
+
 
 # ---------------------------------------------------------------------------
 # Subprocess helper
@@ -36,7 +39,7 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
     """
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
+        return r.returncode, r.stdout, _TCP_PORT_INFO.sub("", r.stderr)
     except subprocess.TimeoutExpired:
         return -1, "", "timeout"
     except Exception as e:
@@ -490,7 +493,9 @@ def build_device_manifest(config: dict, discovery_data: list[dict]) -> list[dict
             continue
 
         if not server:
-            logger.warning("Device %d (%s): no server configured, skipping", i, name)
+            logger.warning(
+                "Device %d (%s): no valid server configured, skipping", i, name
+            )
             continue
 
         # Resolve device_id → bus_id

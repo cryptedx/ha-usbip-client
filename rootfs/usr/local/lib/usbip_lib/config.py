@@ -27,6 +27,7 @@ NOTIFICATION_TYPES = [
 ]
 
 LEGACY_WEBUI_PORT_FIELD = "webui_port"
+INVALID_PORT_ERROR = "port must be between 1 and 65535"
 
 
 def _strip_virtual_config_fields(config: dict) -> tuple[dict, bool]:
@@ -48,9 +49,9 @@ def _build_supervisor_config_payload(options: dict) -> tuple[dict, str | None]:
     normalized_options, _ = normalize_app_config(normalized_options)
     normalized_options, _ = _strip_virtual_config_fields(normalized_options)
 
-    error = _invalid_port_detail(normalized_options)
-    if error:
-        return {}, error
+    errors = get_port_errors(normalized_options)
+    if errors:
+        return {}, errors[0]
 
     return {"options": normalized_options}, None
 
@@ -196,30 +197,26 @@ def parse_port(value: object) -> int | None:
     return port if 1 <= port <= 65535 else None
 
 
-def _invalid_port_detail(config: dict) -> str | None:
-    """Return a message naming the first invalid server port in the config."""
-    ports = [("usbipd_server_port", config.get("usbipd_server_port"))]
-    devices = config.get("devices")
-    for device in devices if isinstance(devices, list) else []:
-        if isinstance(device, dict):
-            ports.append((f"port of {device.get('name', '')}", device.get("port")))
-
-    for label, value in ports:
-        if value is not None and parse_port(value) is None:
-            return f"Invalid {label}: must be between 1 and 65535."
-    return None
-
-
-def split_server(server: str, default_port: int = USBIP_PORT) -> tuple[str, int]:
+def split_server(
+    server: str, default_port: int | None = USBIP_PORT
+) -> tuple[str, int | None]:
     """Split ``host`` or ``host:port`` into host and port.
 
     An IPv6 address needs brackets to carry a port: ``[fe80::1]:4000``.
+
+    Raises:
+        ValueError: The server names an invalid port.
     """
-    m = re.fullmatch(r"(?:\[(.+)\]|([^:\[\]]+)):([0-9]+)", server)
-    port = parse_port(m.group(3)) if m else None
-    if port is None:
+    m = re.fullmatch(r"(?:\[(.+)\]|([^:\[\]]+))(?::([^:]*))?", server)
+    if not m:
         return server, default_port
-    return m.group(1) or m.group(2), port
+    host = m.group(1) or m.group(2)
+    if m.group(3) is None:
+        return host, default_port
+    port = parse_port(m.group(3))
+    if port is None:
+        raise ValueError(INVALID_PORT_ERROR)
+    return host, port
 
 
 def format_server(host: str, port: int) -> str:
@@ -233,22 +230,64 @@ def format_server(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def get_default_port(config: dict) -> int:
-    """Return the port of servers without a port of their own."""
-    return parse_port(config.get("usbipd_server_port")) or USBIP_PORT
+def resolve_server(
+    address: object, port: object = None, default_port: object = None
+) -> str:
+    """Name the server at an address, see :func:`format_server`.
+
+    *port* wins over a port in the address, which wins over *default_port*.
+
+    Raises:
+        ValueError: One of the ports is invalid.
+    """
+    host, address_port = split_server(str(address or "").strip(), None)
+    candidates = (port, address_port, default_port, USBIP_PORT)
+    server_port = parse_port(next(p for p in candidates if p is not None))
+    if server_port is None:
+        raise ValueError(INVALID_PORT_ERROR)
+    return format_server(host, server_port)
+
+
+def get_port_errors(config: dict) -> list[str]:
+    """Describe every invalid server port in the config."""
+    checks = [
+        ("usbipd_server_address", config.get("usbipd_server_address"), None),
+        ("usbipd_server_port", "", config.get("usbipd_server_port")),
+    ]
+    devices = config.get("devices")
+    for device in devices if isinstance(devices, list) else []:
+        if isinstance(device, dict):
+            name = device.get("name", "")
+            checks.append((f"server of {name}", device.get("server"), None))
+            checks.append((f"port of {name}", "", device.get("port")))
+
+    errors = []
+    for label, address, port in checks:
+        try:
+            resolve_server(address, port)
+        except ValueError as e:
+            errors.append(f"Invalid {label}: {e}")
+    return errors
+
+
+def get_device_server(config: dict, device: dict) -> str:
+    """Return the USB/IP server of a configured device.
+
+    The string is empty without a valid server; :func:`get_port_errors` tells
+    what is wrong.
+    """
+    address = device.get("server") or config.get("usbipd_server_address")
+    try:
+        return resolve_server(
+            address, device.get("port"), config.get("usbipd_server_port")
+        )
+    except ValueError:
+        return ""
 
 
 def get_default_server(config: dict) -> str:
     """Return the default USB/IP server, or an empty string."""
-    address = str(config.get("usbipd_server_address") or "").strip()
-    return format_server(*split_server(address, get_default_port(config)))
-
-
-def get_device_server(config: dict, device: dict) -> str:
-    """Return the USB/IP server of a configured device, or an empty string."""
-    address = device.get("server") or config.get("usbipd_server_address") or ""
-    host, port = split_server(str(address).strip(), get_default_port(config))
-    return format_server(host, parse_port(device.get("port")) or port)
+    return get_device_server(config, {})
 
 
 def get_unique_servers(config: dict) -> set[str]:

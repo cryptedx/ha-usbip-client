@@ -11,6 +11,7 @@ import time
 
 from usbip_lib.config import get_app_config
 from usbip_lib.config import get_default_server
+from usbip_lib.config import get_port_errors
 from usbip_lib.config import get_unique_servers
 from usbip_lib.constants import LEFTOVER_RELEASE_SECONDS
 from usbip_lib.events import write_event
@@ -41,9 +42,13 @@ def main() -> int:
     default_server = get_default_server(config)
     attach_delay = config.get("attach_delay", 2)
 
-    if not default_server:
+    if not config.get("usbipd_server_address"):
         logger.error("No usbipd_server_address configured.")
         return 1
+
+    # Servers and devices with an invalid port are left out below.
+    for error in get_port_errors(config):
+        logger.error("%s. Skipping it.", error)
 
     logger.info("Attach delay between devices: %ds", attach_delay)
 

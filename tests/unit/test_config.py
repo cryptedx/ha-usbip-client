@@ -10,7 +10,9 @@ from usbip_lib.config import (
     format_server,
     get_app_config,
     get_app_state,
+    get_default_server,
     get_device_server,
+    get_port_errors,
     get_unique_servers,
     list_installed_apps,
     normalize_app_config,
@@ -18,6 +20,7 @@ from usbip_lib.config import (
     normalize_notification_config,
     normalize_post_reattach_actions_config,
     parse_port,
+    resolve_server,
     restart_app,
     send_ha_notification,
     set_app_config,
@@ -301,6 +304,13 @@ class TestServerPort:
             (4000, {"server": "other"}, "other:4000"),
             (None, {"server": "other", "port": 5000}, "other:5000"),
             (None, {"server": None, "port": None}, "host"),
+            (4000, {"server": "h:5000", "port": 6000}, "h:6000"),
+            (4000, {"server": "h:5000"}, "h:5000"),
+            (None, {"server": "[fe80::1]"}, "fe80::1"),
+            (None, {"server": "h:0"}, ""),
+            (None, {"port": 0}, ""),
+            (0, {}, ""),
+            (0, {"port": 5000}, "host:5000"),
         ],
     )
     def test_effective_port(self, global_port, device, expected):
@@ -317,7 +327,9 @@ class TestServerPort:
             ("host:4000", ("host", 4000)),
             ("[fe80::1]:4000", ("fe80::1", 4000)),
             ("fe80::1", ("fe80::1", 3240)),
-            ("host:99999", ("host:99999", 3240)),
+            ("[fe80::1]", ("fe80::1", 3240)),
+            ("::1", ("::1", 3240)),
+            ("1::", ("1::", 3240)),
         ],
     )
     def test_split_server(self, server, expected):
@@ -330,7 +342,12 @@ class TestServerPort:
 
     @pytest.mark.parametrize(
         "options",
-        [{"usbipd_server_port": 0}, {"devices": [{"name": "Stick", "port": 65536}]}],
+        [
+            {"usbipd_server_port": 0},
+            {"usbipd_server_address": "h:70000"},
+            {"devices": [{"name": "Stick", "port": 65536}]},
+            {"devices": [{"name": "Stick", "server": "h:0"}]},
+        ],
     )
     def test_invalid_port_is_not_sent_to_supervisor(self, mocker, options):
         request = mocker.patch("usbip_lib.config.supervisor_request")
@@ -340,6 +357,28 @@ class TestServerPort:
         assert result["result"] == "error"
         assert "between 1 and 65535" in result["message"]
         request.assert_not_called()
+
+    @pytest.mark.parametrize("address", ["h:", "h:0", "h:99999", "h:x", "[fe80::1]:0"])
+    def test_invalid_port_in_address_is_rejected(self, address):
+        with pytest.raises(ValueError, match="between 1 and 65535"):
+            resolve_server(address)
+
+    def test_all_invalid_ports_are_named(self):
+        config = {
+            "usbipd_server_address": "h:70000",
+            "devices": [
+                {"name": "A", "server": "h:0"},
+                {"name": "B", "port": 0},
+                {"name": "C", "server": "fe80::1", "port": 4000},
+            ],
+        }
+        assert get_port_errors(config) == [
+            "Invalid usbipd_server_address: port must be between 1 and 65535",
+            "Invalid server of A: port must be between 1 and 65535",
+            "Invalid port of B: port must be between 1 and 65535",
+        ]
+        assert get_default_server(config) == ""
+        assert get_unique_servers(config) == {"[fe80::1]:4000"}
 
     def test_valid_ports_are_sent_to_supervisor(self, mocker):
         request = mocker.patch(

@@ -73,7 +73,7 @@ For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
   - **name**: Display name.
   - **device_or_bus_id**: Bus ID (`1-1.1.3`) or USB device ID (`0658:0200`). A device ID is found again when the device moves to another port of the server. If the server has several devices with the same device ID, use the bus ID: by device ID the app may attach the other one.
   - **server**: Optional address of another USB/IP server for this device. Default `usbipd_server_address`.
-  - **port**: Optional TCP port of the USB/IP server for this device. Default `usbipd_server_port`. Devices on the same host but different ports belong to different servers. The app shows a server on a port other than `3240` as `host:port`.
+  - **port**: Optional TCP port of the USB/IP server for this device. Default `usbipd_server_port`. Devices on the same host but different ports belong to different servers. The app shows a server on a port other than `3240` as `host:port`. A server address may also be written that way; `port` wins over a port in the address, which wins over `usbipd_server_port`.
 
 Example:
 

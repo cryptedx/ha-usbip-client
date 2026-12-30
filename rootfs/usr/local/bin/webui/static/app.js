@@ -858,10 +858,7 @@ async function loadConfig(forceReload = false) {
     const attSrv = document.getElementById('attach-server');
     if (!attSrv.value) attSrv.value = cfg.usbipd_server_address || '';
 
-    // An empty port means the configured default port
-    ['discover-port', 'attach-port', 'scan-port'].forEach(id => {
-        document.getElementById(id).placeholder = cfg.usbipd_server_port ?? 3240;
-    });
+    updatePortPlaceholders(cfg);
 
     // Populate scan subnet
     const scanSub = document.getElementById('scan-subnet');
@@ -985,8 +982,17 @@ function readIntegerConfig(id, fallback) {
     return Number.isInteger(value) ? value : fallback;
 }
 
-// The API rejects ports out of range, so pass them on unchanged.
+// An empty port field means the configured default port.
+function updatePortPlaceholders(cfg) {
+    ['discover-port', 'attach-port', 'scan-port'].forEach(id => {
+        document.getElementById(id).placeholder = cfg.usbipd_server_port ?? 3240;
+    });
+}
+
+// The API rejects invalid ports, so pass them on. The value of a number input
+// is empty while it holds text that is not a number.
 function readServerPort(input) {
+    if (input?.validity?.badInput) return 'invalid';
     const value = input ? input.value.trim() : '';
     return value ? Number(value) : null;
 }
@@ -1051,6 +1057,7 @@ async function saveConfig() {
     const data = await api('/api/config', { method: 'POST', body: JSON.stringify(config) });
     if (data.ok) {
         currentConfig = { ...(currentConfig || {}), ...config };
+        updatePortPlaceholders(config);
         toast('Configuration saved! Restart app to apply.');
     } else {
         const detail = data.detail || data.error || data.response?.message || 'unknown error';

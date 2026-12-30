@@ -300,6 +300,17 @@ class TestAttachDevice:
 class TestServerPort:
     """The usbip commands and the probe use the port of the server."""
 
+    def test_port_info_is_not_part_of_the_error(self, mocker):
+        mocker.patch(
+            "usbip_lib.usbip.subprocess.run",
+            return_value=mocker.Mock(
+                returncode=1,
+                stdout="",
+                stderr='usbip: info: using port 4000 ("4000")\nusbip: error: tcp connect\n',
+            ),
+        )
+        assert run_cmd(["usbip"]) == (1, "", "usbip: error: tcp connect\n")
+
     @pytest.mark.parametrize(
         ("server", "option"),
         [("host", []), ("host:4000", ["--tcp-port", "4000"])],

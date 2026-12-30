@@ -15,10 +15,8 @@ from flask import Flask, g, jsonify, make_response, render_template, request
 from gevent.pywsgi import WSGIServer
 
 from usbip_lib.config import (
-    format_server,
     get_app_config,
     get_app_state,
-    get_default_port,
     get_default_server,
     get_device_server,
     get_unique_servers,
@@ -26,7 +24,7 @@ from usbip_lib.config import (
     normalize_app_config,
     normalize_dependent_apps_config,
     normalize_notification_config,
-    parse_port,
+    resolve_server,
     restart_app,
     send_ha_notification,
     set_app_config,
@@ -72,7 +70,6 @@ from usbip_lib.usbip import (
 # ---------------------------------------------------------------------------
 APP_VERSION = "1.0.10"
 LOG_BUFFER_MAX = 2000
-INVALID_PORT_ERROR = "port must be between 1 and 65535"
 VALID_WEBUI_TABS = {
     "dashboard",
     "devices",
@@ -228,14 +225,17 @@ def _fetch_logs_direct() -> list[str]:
         return []
 
 
-def _request_port(value: object) -> int | None:
-    """Return the server port of an API request, or None if it is invalid.
+def _resolve_request_servers(addresses: list[str], port: object) -> list[str]:
+    """Return the servers an API request means.
 
-    Without a port the configured default applies, as for configured devices.
+    Without any port the configured default applies, as for configured devices.
+
+    Raises:
+        ValueError: A port is invalid.
     """
-    if value in (None, ""):
-        return get_default_port(get_app_config())
-    return parse_port(value)
+    default_port = get_app_config().get("usbipd_server_port")
+    port = None if port == "" else port
+    return [resolve_server(address, port, default_port) for address in addresses]
 
 
 def _classify_usbip_error(raw_error: str, server: str = "", target: str = "") -> str:
@@ -588,10 +588,10 @@ def api_discover():
     server = request.args.get("server", "").strip()
     if not server:
         return jsonify({"ok": False, "error": "server parameter required"}), 400
-    port = _request_port(request.args.get("port"))
-    if port is None:
-        return jsonify({"ok": False, "error": INVALID_PORT_ERROR}), 400
-    server = format_server(*split_server(server, port))
+    try:
+        [server] = _resolve_request_servers([server], request.args.get("port"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
     devices = parse_usbip_list(server)
     for d in devices:
         d["usb_name"] = lookup_usb_name(d.get("device_id", ""))
@@ -608,10 +608,10 @@ def api_attach():
     name = data.get("name", busid)
     if not server or not busid:
         return jsonify({"ok": False, "error": "server and busid required"}), 400
-    port = _request_port(data.get("port"))
-    if port is None:
-        return jsonify({"ok": False, "error": INVALID_PORT_ERROR}), 400
-    server = format_server(*split_server(server, port))
+    try:
+        [server] = _resolve_request_servers([server], data.get("port"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
 
     # Pre-detach
     success = attach_device(server=server, bus_id=busid, device_name=name)
@@ -682,7 +682,7 @@ def api_attach_all():
                 {
                     "name": name,
                     "ok": False,
-                    "detail": "Missing config: server and device_or_bus_id are required",
+                    "detail": "Missing or invalid config: server and device_or_bus_id are required",
                 }
             )
             continue
@@ -895,9 +895,6 @@ def api_scan():
     subnet = data.get("subnet", "").strip()
     if not subnet:
         return jsonify({"ok": False, "error": "subnet required"}), 400
-    port = _request_port(data.get("port"))
-    if port is None:
-        return jsonify({"ok": False, "error": INVALID_PORT_ERROR}), 400
 
     # Parse CIDR: 192.168.1.0/24
     m = re.match(r"^(\d+\.\d+\.\d+)\.(\d+)/(\d+)$", subnet)
@@ -921,6 +918,11 @@ def api_scan():
         start_host = int(m.group(2))
         hosts = [f"{base}.{start_host + i}" for i in range(1, min(host_count - 1, 255))]
 
+    try:
+        servers = _resolve_request_servers(hosts[:254], data.get("port"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
     results = []
 
     def _probe(server):
@@ -930,10 +932,8 @@ def api_scan():
             results.append({"server": server, "latency_ms": lat, "devices": devs})
 
     threads = []
-    for ip in hosts[:254]:
-        t = threading.Thread(
-            target=_probe, args=(format_server(ip, port),), daemon=True
-        )
+    for server in servers:
+        t = threading.Thread(target=_probe, args=(server,), daemon=True)
         threads.append(t)
         t.start()
     for t in threads:
