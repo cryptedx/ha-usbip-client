@@ -58,6 +58,7 @@ For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
 
 - **log_level**: Optional log verbosity. Default `info`. Allowed: `trace`, `debug`, `info`, `notice`, `warning`, `error`, `fatal`.
 - **usbipd_server_address**: IP address of the USB/IP server.
+- **usbipd_server_port**: Optional TCP port of the USB/IP server. Default `3240`, range `1-65535`. It also applies to devices with their own `server`, unless they set `port`.
 - **attach_delay**: Optional delay between attachment attempts. Default `2`, range `0-30`.
 - **monitor_interval**: Optional health check interval. Default `30`, range `10-300`.
 - **reattach_retries**: Optional reattach retries. Default `3`, range `0-10`; `0` disables automatic reattach attempts.
@@ -71,6 +72,8 @@ For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
 - **devices**: Device list containing:
   - **name**: Display name.
   - **device_or_bus_id**: Bus ID (`1-1.1.3`) or USB device ID (`0658:0200`). A device ID is found again when the device moves to another port of the server. If the server has several devices with the same device ID, use the bus ID: by device ID the app may attach the other one.
+  - **server**: Optional address of another USB/IP server for this device. Default `usbipd_server_address`.
+  - **port**: Optional TCP port of the USB/IP server for this device. Default `usbipd_server_port`. Devices on the same host but different ports belong to different servers. The app shows a server on a port other than `3240` as `host:port`.
 
 Example:
 
@@ -100,6 +103,10 @@ devices:
     device_or_bus_id: "1-1.1.3"
   - name: "Z-Wave Stick"
     device_or_bus_id: "1-1.2"
+  - name: "Smart Meter Reader"
+    device_or_bus_id: "1-1"
+    server: "192.168.1.45"
+    port: 3241
 ```
 
 ## Usage

@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Server port**: The USB/IP server may listen on another TCP port than `3240`. Set `usbipd_server_port` for all devices or `port` for a single one. The WebUI has a port field next to each server address and shows a server on another port as `host:port`. Without these options nothing changes.
+
 ## [1.0.10] - 2026-12-26
 
 ### Fixed
