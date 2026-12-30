@@ -1799,3 +1799,180 @@ class TestSystemRestart:
         assert resp.get_json() == {"ok": True, "accepted": True}
         thread_cls.assert_called_once()
         thread_mock.start.assert_called_once()
+
+
+class TestServerPort:
+    CONFIG = {
+        "usbipd_server_address": "usbip-host",
+        "usbipd_server_port": 4000,
+        "devices": [
+            {"name": "A", "device_or_bus_id": "1-1"},
+            {"name": "B", "device_or_bus_id": "0658:0200", "port": 5000},
+            {"name": "C", "device_or_bus_id": "1-1", "port": 3240},
+        ],
+    }
+
+    @pytest.mark.parametrize("port", ["0", "65536", "abc", "-1"])
+    def test_invalid_port_is_rejected(self, client, mocker, port):
+        discover = mocker.patch("app.parse_usbip_list")
+        attach = mocker.patch("app.attach_device")
+        ping = mocker.patch("app.ping_server")
+
+        responses = [
+            client.get(f"/api/discover?server=h&port={port}"),
+            client.post(
+                "/api/attach", json={"server": "h", "busid": "1-1", "port": port}
+            ),
+            client.post("/api/scan", json={"subnet": "192.168.1.44", "port": port}),
+        ]
+
+        for resp in responses:
+            assert resp.status_code == 400
+            assert resp.get_json()["error"] == "port must be between 1 and 65535"
+        discover.assert_not_called()
+        attach.assert_not_called()
+        ping.assert_not_called()
+
+    @pytest.mark.parametrize("route", ["/api/config", "/api/config/restore"])
+    def test_config_with_invalid_port_is_not_saved(self, client, route):
+        resp = client.post(route, json={"usbipd_server_port": 70000})
+        data = resp.get_json()
+        assert data["ok"] is False
+        assert "between 1 and 65535" in data["response"]["message"]
+
+    @pytest.mark.parametrize(
+        ("query", "server", "port"),
+        [("", "h:4000", 4000), ("&port=", "h:4000", 4000), ("&port=3240", "h", 3240)],
+    )
+    def test_discover(self, client, mocker, query, server, port):
+        mocker.patch("app.get_app_config", return_value=self.CONFIG)
+        discover = mocker.patch("app.parse_usbip_list", return_value=[])
+
+        data = client.get(f"/api/discover?server=h{query}").get_json()
+
+        discover.assert_called_once_with(server)
+        assert (data["server"], data["port"]) == ("h", port)
+
+    def test_attach(self, client, mocker):
+        attach = mocker.patch("app.attach_device", return_value=True)
+        client.post("/api/attach", json={"server": "h", "busid": "1-1", "port": 4000})
+        attach.assert_called_once_with(server="h:4000", bus_id="1-1", device_name="1-1")
+
+    def test_scan(self, client, mocker):
+        ping = mocker.patch("app.ping_server", return_value=1.0)
+        discover = mocker.patch("app.parse_usbip_list", return_value=[])
+
+        data = client.post(
+            "/api/scan", json={"subnet": "192.168.1.44", "port": 4000}
+        ).get_json()
+
+        ping.assert_called_once_with("192.168.1.44:4000", timeout=1.5)
+        discover.assert_called_once_with("192.168.1.44:4000")
+        assert data["servers"][0]["server"] == "192.168.1.44:4000"
+
+    def test_attach_all_uses_port_of_each_device(self, client, mocker):
+        mocker.patch("app.get_app_config", return_value=self.CONFIG)
+        mocker.patch("app.time.sleep")
+        discover = mocker.patch(
+            "app.parse_usbip_list",
+            return_value=[
+                {
+                    "server": "usbip-host:5000",
+                    "busid": "1-1",
+                    "name": "Stick",
+                    "device_id": "0658:0200",
+                }
+            ],
+        )
+        run = mocker.patch("app.run_cmd", return_value=(1, "", "timeout"))
+
+        results = client.post("/api/attach-all").get_json()["results"]
+
+        discover.assert_called_once_with("usbip-host:5000")
+        attach = ["attach", "--remote", "usbip-host", "--busid", "1-1"]
+        assert [c.args[0] for c in run.call_args_list if "attach" in c.args[0]] == [
+            ["usbip", "--tcp-port", "4000", *attach],
+            ["usbip", "--tcp-port", "5000", *attach],
+            ["usbip", *attach],
+        ]
+        assert [r["detail"].rsplit(" ", 1)[1] for r in results] == [
+            "4000.",
+            "5000.",
+            "3240.",
+        ]
+
+    def test_diagnostics_probe_the_default_port(self, client, mocker):
+        mocker.patch("app.get_app_config", return_value=self.CONFIG)
+        mocker.patch("app.run_cmd", return_value=(0, "", ""))
+        ping = mocker.patch("app.ping_server", return_value=1.0)
+        mocker.patch("app.parse_usbip_list", return_value=[])
+
+        data = client.get("/api/diagnostics").get_json()
+
+        ping.assert_called_once_with("usbip-host:4000", timeout=1.5)
+        assert data["default_server"] == "usbip-host:4000"
+
+    def test_health_checker_probes_each_port(self, mocker, mock_usbip_env):
+        import app as app_module
+
+        mocker.patch("app.get_app_config", return_value=self.CONFIG)
+        ping = mocker.patch("app.ping_server", return_value=1.0)
+        mocker.patch("app.time.sleep", side_effect=SystemExit)
+        mocker.patch.object(app_module, "health_state", {})
+        mocker.patch.object(app_module, "latency_buffer", [])
+        mocker.patch.object(app_module, "last_persisted_latency", {})
+
+        with pytest.raises(SystemExit):
+            app_module._health_checker()
+
+        expected = {"usbip-host", "usbip-host:4000", "usbip-host:5000"}
+        assert {c.args[0] for c in ping.call_args_list} == expected
+        assert set(app_module.health_state) == expected
+
+    def test_pages_have_port_fields(self, client):
+        html = client.get("/").get_data(as_text=True)
+        for field in ("cfg-server-port", "discover-port", "attach-port", "scan-port"):
+            assert f'id="{field}"' in html
+
+    def test_config_form_saves_ports_only_when_set(self, client):
+        js = client.get("/static/app.js").get_data(as_text=True)
+        saved = _run_node(
+            "\n".join(
+                [
+                    "const input = value => ({ value });",
+                    "const row = (name, port) => ({ querySelector: sel => input({",
+                    "  '.cfg-dev-name': name, '.cfg-dev-id': '1-1',",
+                    "  '.cfg-dev-server': '', '.cfg-dev-port': port }[sel]) });",
+                    "let serverPort = '';",
+                    "global.document = {",
+                    "  querySelectorAll: () => [row('A', ''), row('B', '4000')],",
+                    "  getElementById: id => input(id === 'cfg-server-port' ? serverPort : '1'),",
+                    "};",
+                    "let logAutoScroll, currentConfig = null;",
+                    "const saved = [];",
+                    "function toast() {}",
+                    "function getSelectedNotificationTypes() { return []; }",
+                    "function getPostReattachActionsFromForm() { return []; }",
+                    "async function api(path, opts) {",
+                    "  if (opts) saved.push(JSON.parse(opts.body));",
+                    "  return { ok: true, config: {} };",
+                    "}",
+                    _extract_js_function(js, "readIntegerConfig"),
+                    _extract_js_function(js, "readServerPort"),
+                    "async " + _extract_js_function(js, "saveConfig"),
+                    "(async () => {",
+                    "  await saveConfig();",
+                    "  serverPort = '70000';",
+                    "  await saveConfig();",
+                    "  process.stdout.write(JSON.stringify(saved));",
+                    "})();",
+                ]
+            )
+        )
+
+        assert "usbipd_server_port" not in saved[0]
+        assert saved[0]["devices"] == [
+            {"name": "A", "device_or_bus_id": "1-1"},
+            {"name": "B", "device_or_bus_id": "1-1", "port": 4000},
+        ]
+        assert saved[1]["usbipd_server_port"] == 70000  # rejected by the API

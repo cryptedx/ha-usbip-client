@@ -15,16 +15,22 @@ from flask import Flask, g, jsonify, make_response, render_template, request
 from gevent.pywsgi import WSGIServer
 
 from usbip_lib.config import (
+    format_server,
     get_app_config,
     get_app_state,
+    get_default_port,
+    get_default_server,
+    get_device_server,
     get_unique_servers,
     list_installed_apps,
     normalize_app_config,
     normalize_dependent_apps_config,
     normalize_notification_config,
+    parse_port,
     restart_app,
     send_ha_notification,
     set_app_config,
+    split_server,
 )
 from usbip_lib.constants import (
     EVENTS_API_MAX_LIMIT,
@@ -58,6 +64,7 @@ from usbip_lib.usbip import (
     ping_server,
     resolve_device_id_to_bus_id,
     run_cmd,
+    usbip_cmd,
 )
 
 # ---------------------------------------------------------------------------
@@ -65,6 +72,7 @@ from usbip_lib.usbip import (
 # ---------------------------------------------------------------------------
 APP_VERSION = "1.0.10"
 LOG_BUFFER_MAX = 2000
+INVALID_PORT_ERROR = "port must be between 1 and 65535"
 VALID_WEBUI_TABS = {
     "dashboard",
     "devices",
@@ -220,6 +228,16 @@ def _fetch_logs_direct() -> list[str]:
         return []
 
 
+def _request_port(value: object) -> int | None:
+    """Return the server port of an API request, or None if it is invalid.
+
+    Without a port the configured default applies, as for configured devices.
+    """
+    if value in (None, ""):
+        return get_default_port(get_app_config())
+    return parse_port(value)
+
+
 def _classify_usbip_error(raw_error: str, server: str = "", target: str = "") -> str:
     """Convert low-level usbip errors to actionable user-facing messages."""
     error = (raw_error or "").strip()
@@ -231,7 +249,7 @@ def _classify_usbip_error(raw_error: str, server: str = "", target: str = "") ->
     if "timeout" in lowered:
         return (
             f"Timed out while contacting {server}. "
-            "Check server reachability and port 3240."
+            f"Check server reachability and port {split_server(server)[1]}."
         )
     if any(
         token in lowered
@@ -570,11 +588,16 @@ def api_discover():
     server = request.args.get("server", "").strip()
     if not server:
         return jsonify({"ok": False, "error": "server parameter required"}), 400
+    port = _request_port(request.args.get("port"))
+    if port is None:
+        return jsonify({"ok": False, "error": INVALID_PORT_ERROR}), 400
+    server = format_server(*split_server(server, port))
     devices = parse_usbip_list(server)
     for d in devices:
         d["usb_name"] = lookup_usb_name(d.get("device_id", ""))
     write_event("discover", f"Discovered {len(devices)} device(s)", server=server)
-    return jsonify({"ok": True, "devices": devices, "server": server})
+    host, port = split_server(server)
+    return jsonify({"ok": True, "devices": devices, "server": host, "port": port})
 
 
 @app.route("/api/attach", methods=["POST"])
@@ -585,6 +608,10 @@ def api_attach():
     name = data.get("name", busid)
     if not server or not busid:
         return jsonify({"ok": False, "error": "server and busid required"}), 400
+    port = _request_port(data.get("port"))
+    if port is None:
+        return jsonify({"ok": False, "error": INVALID_PORT_ERROR}), 400
+    server = format_server(*split_server(server, port))
 
     # Pre-detach
     success = attach_device(server=server, bus_id=busid, device_name=name)
@@ -640,7 +667,6 @@ def api_detach_all():
 @app.route("/api/attach-all", methods=["POST"])
 def api_attach_all():
     config = get_app_config()
-    default_server = config.get("usbipd_server_address", "")
     devices = config.get("devices", [])
     results = []
 
@@ -650,7 +676,7 @@ def api_attach_all():
     for dev in devices:
         name = dev.get("name", "")
         dev_or_bus = dev.get("device_or_bus_id", "")
-        server = dev.get("server") or default_server
+        server = get_device_server(config, dev)
         if not dev_or_bus or not server:
             results.append(
                 {
@@ -680,10 +706,11 @@ def api_attach_all():
                 continue
             busid = resolved_busid
 
-        run_cmd(["usbip", "detach", "-r", server, "-b", busid])
+        host, port = split_server(server)
+        run_cmd(["usbip", "detach", "-r", host, "-b", busid])
         time.sleep(0.5)
         rc, out, err = run_cmd(
-            ["usbip", "attach", "--remote", server, "--busid", busid]
+            usbip_cmd(port, "attach", "--remote", host, "--busid", busid)
         )
         ok = rc == 0
         results.append(
@@ -712,7 +739,7 @@ def api_attach_all():
 def api_diagnostics():
     """Return lightweight first-run diagnostics for dashboard visibility."""
     config = get_app_config()
-    default_server = config.get("usbipd_server_address", "").strip()
+    default_server = get_default_server(config)
 
     module_loaded = os.path.exists("/sys/module/vhci_hcd")
     cmd_rc, _, _ = run_cmd(["which", "usbip"], timeout=5)
@@ -868,6 +895,9 @@ def api_scan():
     subnet = data.get("subnet", "").strip()
     if not subnet:
         return jsonify({"ok": False, "error": "subnet required"}), 400
+    port = _request_port(data.get("port"))
+    if port is None:
+        return jsonify({"ok": False, "error": INVALID_PORT_ERROR}), 400
 
     # Parse CIDR: 192.168.1.0/24
     m = re.match(r"^(\d+\.\d+\.\d+)\.(\d+)/(\d+)$", subnet)
@@ -893,15 +923,17 @@ def api_scan():
 
     results = []
 
-    def _probe(ip):
-        lat = ping_server(ip, timeout=1.5)
+    def _probe(server):
+        lat = ping_server(server, timeout=1.5)
         if lat is not None:
-            devs = parse_usbip_list(ip)
-            results.append({"server": ip, "latency_ms": lat, "devices": devs})
+            devs = parse_usbip_list(server)
+            results.append({"server": server, "latency_ms": lat, "devices": devs})
 
     threads = []
     for ip in hosts[:254]:
-        t = threading.Thread(target=_probe, args=(ip,), daemon=True)
+        t = threading.Thread(
+            target=_probe, args=(format_server(ip, port),), daemon=True
+        )
         threads.append(t)
         t.start()
     for t in threads:
