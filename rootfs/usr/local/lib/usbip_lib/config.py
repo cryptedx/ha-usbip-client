@@ -1,6 +1,7 @@
 """Home Assistant Supervisor API client for reading/writing app config."""
 
 import json
+import re
 import urllib.request
 
 from .constants import (
@@ -8,6 +9,7 @@ from .constants import (
     POST_REATTACH_ACTION_TIMEOUT_SECONDS,
     SUPERVISOR_TOKEN,
     SUPERVISOR_URL,
+    USBIP_PORT,
 )
 
 
@@ -45,6 +47,10 @@ def _build_supervisor_config_payload(options: dict) -> tuple[dict, str | None]:
     normalized_options = dict(options)
     normalized_options, _ = normalize_app_config(normalized_options)
     normalized_options, _ = _strip_virtual_config_fields(normalized_options)
+
+    error = _invalid_port_detail(normalized_options)
+    if error:
+        return {}, error
 
     return {"options": normalized_options}, None
 
@@ -180,13 +186,78 @@ def normalize_app_config(config: dict) -> tuple[dict, bool]:
     return normalized, (dependent_changed or notification_changed or action_changed)
 
 
+def parse_port(value: object) -> int | None:
+    """Return a TCP port given as number or digits, or None if it is invalid."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    if not re.fullmatch(r"[0-9]{1,5}", str(value).strip()):
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def _invalid_port_detail(config: dict) -> str | None:
+    """Return a message naming the first invalid server port in the config."""
+    ports = [("usbipd_server_port", config.get("usbipd_server_port"))]
+    devices = config.get("devices")
+    for device in devices if isinstance(devices, list) else []:
+        if isinstance(device, dict):
+            ports.append((f"port of {device.get('name', '')}", device.get("port")))
+
+    for label, value in ports:
+        if value is not None and parse_port(value) is None:
+            return f"Invalid {label}: must be between 1 and 65535."
+    return None
+
+
+def split_server(server: str, default_port: int = USBIP_PORT) -> tuple[str, int]:
+    """Split ``host`` or ``host:port`` into host and port.
+
+    An IPv6 address needs brackets to carry a port: ``[fe80::1]:4000``.
+    """
+    m = re.fullmatch(r"(?:\[(.+)\]|([^:\[\]]+)):([0-9]+)", server)
+    port = parse_port(m.group(3)) if m else None
+    if port is None:
+        return server, default_port
+    return m.group(1) or m.group(2), port
+
+
+def format_server(host: str, port: int) -> str:
+    """Name a server the way the app refers to it everywhere.
+
+    The port is part of the name unless it is the default one, so two servers
+    on the same host are told apart wherever a server is compared or shown.
+    """
+    if not host or port == USBIP_PORT:
+        return host
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def get_default_port(config: dict) -> int:
+    """Return the port of servers without a port of their own."""
+    return parse_port(config.get("usbipd_server_port")) or USBIP_PORT
+
+
+def get_default_server(config: dict) -> str:
+    """Return the default USB/IP server, or an empty string."""
+    address = str(config.get("usbipd_server_address") or "").strip()
+    return format_server(*split_server(address, get_default_port(config)))
+
+
+def get_device_server(config: dict, device: dict) -> str:
+    """Return the USB/IP server of a configured device, or an empty string."""
+    address = device.get("server") or config.get("usbipd_server_address") or ""
+    host, port = split_server(str(address).strip(), get_default_port(config))
+    return format_server(host, parse_port(device.get("port")) or port)
+
+
 def get_unique_servers(config: dict) -> set[str]:
-    """Collect unique USB/IP server addresses from app config."""
+    """Collect unique USB/IP servers from app config."""
     if not isinstance(config, dict):
         return set()
 
     servers: set[str] = set()
-    default_server = str(config.get("usbipd_server_address", "")).strip()
+    default_server = get_default_server(config)
     if default_server:
         servers.add(default_server)
 
@@ -195,7 +266,7 @@ def get_unique_servers(config: dict) -> set[str]:
         for device in devices:
             if not isinstance(device, dict):
                 continue
-            server = str(device.get("server", "")).strip()
+            server = get_device_server(config, device)
             if server:
                 servers.add(server)
 

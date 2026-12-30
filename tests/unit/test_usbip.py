@@ -16,6 +16,8 @@ from usbip_lib.usbip import (
     is_device_id,
     load_kernel_module,
     lookup_usb_name,
+    parse_usbip_list,
+    ping_server,
     read_device_manifest,
     resolve_device_id_to_bus_id,
     run_cmd,
@@ -103,6 +105,20 @@ class TestParseUsbipPort:
             "       2-1 -> usbip://cafe:3240/1-1.3\n"
         )
         assert _parse_usbip_port_output(out)[0]["device_id"] == "10c4:ea60"
+
+    @pytest.mark.parametrize(
+        ("location", "server"),
+        [
+            ("cafe:3240", "cafe"),
+            ("cafe:4000", "cafe:4000"),
+            ("fe80::1:3240", "fe80::1"),
+            ("fe80::1:4000", "[fe80::1]:4000"),
+        ],
+    )
+    def test_server_keeps_a_port_other_than_the_default(self, location, server):
+        out = SAMPLE_USBIP_PORT_SINGLE.replace("192.168.1.44:3240", location)
+        device = _parse_usbip_port_output(out)[0]
+        assert (device["server"], device["remote_busid"]) == (server, "1-1.4")
 
 
 class TestParseUsbipList:
@@ -281,6 +297,35 @@ class TestAttachDevice:
         assert attach_device("192.168.1.44", "1-1.4", retries=2, delay=0) is False
 
 
+class TestServerPort:
+    """The usbip commands and the probe use the port of the server."""
+
+    @pytest.mark.parametrize(
+        ("server", "option"),
+        [("host", []), ("host:4000", ["--tcp-port", "4000"])],
+    )
+    def test_commands(self, mocker, server, option):
+        run = mocker.patch(
+            "usbip_lib.usbip.run_cmd", return_value=(0, SAMPLE_USBIP_LIST_OUTPUT, "")
+        )
+
+        assert {d["server"] for d in parse_usbip_list(server)} == {server}
+        assert attach_device(server, "1-1.4") is True
+
+        assert [call.args[0] for call in run.call_args_list] == [
+            ["usbip", *option, "list", "-r", "host"],
+            ["usbip", "detach", "-r", "host", "-b", "1-1.4"],
+            ["usbip", *option, "attach", "--remote", "host", "--busid", "1-1.4"],
+        ]
+
+    @pytest.mark.parametrize(("server", "port"), [("host", 3240), ("host:4000", 4000)])
+    def test_ping(self, mocker, server, port):
+        connect = mocker.patch("usbip_lib.usbip.socket.socket").return_value.connect
+
+        assert ping_server(server) is not None
+        connect.assert_called_once_with(("host", port))
+
+
 class TestDetachDevice:
     def test_success(self, mocker):
         mock_run = mocker.patch("usbip_lib.usbip.subprocess.run")
@@ -370,6 +415,24 @@ class TestBuildDeviceManifest:
         }
         manifest = build_device_manifest(config, [])
         assert manifest == []
+
+    def test_same_device_id_on_two_ports_of_one_host(self):
+        config = {
+            "usbipd_server_address": "host",
+            "devices": [
+                {"name": "A", "device_or_bus_id": "10c4:ea60"},
+                {"name": "B", "device_or_bus_id": "10c4:ea60", "port": 4000},
+            ],
+        }
+        discovery = [
+            {"server": "host:4000", "busid": "1-2", "device_id": "10c4:ea60"},
+            {"server": "host", "busid": "1-1", "device_id": "10c4:ea60"},
+        ]
+        manifest = build_device_manifest(config, discovery)
+        assert [(d["server"], d["bus_id"]) for d in manifest] == [
+            ("host", "1-1"),
+            ("host:4000", "1-2"),
+        ]
 
 
 class TestManifestIO:

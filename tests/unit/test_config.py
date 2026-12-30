@@ -7,17 +7,21 @@ import pytest
 import yaml
 
 from usbip_lib.config import (
+    format_server,
     get_app_config,
     get_app_state,
+    get_device_server,
     get_unique_servers,
     list_installed_apps,
     normalize_app_config,
     normalize_dependent_apps_config,
     normalize_notification_config,
     normalize_post_reattach_actions_config,
+    parse_port,
     restart_app,
     send_ha_notification,
     set_app_config,
+    split_server,
     supervisor_request,
 )
 
@@ -258,6 +262,95 @@ class TestGetUniqueServers:
         assert get_unique_servers({}) == set()
         assert get_unique_servers({"devices": [None, "bad", {"server": ""}]}) == set()
         assert get_unique_servers([]) == set()
+
+    def test_ports_on_one_host_are_separate_servers(self):
+        servers = get_unique_servers(
+            {
+                "usbipd_server_address": "192.168.1.44",
+                "devices": [{}, {"port": 4000}, {"server": "h2"}, {"port": 3240}],
+            }
+        )
+        assert servers == {"192.168.1.44", "192.168.1.44:4000", "h2"}
+
+
+class TestServerPort:
+    def test_schema_keeps_ports_optional(self):
+        schema = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))["schema"]
+        assert schema["usbipd_server_port"] == "port?"
+        assert schema["devices"][0]["port"] == "port?"
+
+    @pytest.mark.parametrize("value", [1, 3240, 65535, "4000"])
+    def test_parse_port_accepts(self, value):
+        assert parse_port(value) == int(value)
+
+    @pytest.mark.parametrize(
+        "value", [0, 65536, -1, True, 1.5, None, "", "abc", "4000 -d", [4000]]
+    )
+    def test_parse_port_rejects(self, value):
+        assert parse_port(value) is None
+
+    @pytest.mark.parametrize(
+        ("global_port", "device", "expected"),
+        [
+            (None, {}, "host"),
+            (3240, {}, "host"),
+            (4000, {}, "host:4000"),
+            (4000, {"port": 5000}, "host:5000"),
+            (4000, {"port": 3240}, "host"),
+            (None, {"port": 5000}, "host:5000"),
+            (4000, {"server": "other"}, "other:4000"),
+            (None, {"server": "other", "port": 5000}, "other:5000"),
+            (None, {"server": None, "port": None}, "host"),
+        ],
+    )
+    def test_effective_port(self, global_port, device, expected):
+        config = {"usbipd_server_address": "host", "usbipd_server_port": global_port}
+        assert get_device_server(config, device) == expected
+
+    def test_port_without_address_is_no_server(self):
+        assert get_device_server({"usbipd_server_port": 4000}, {"port": 5000}) == ""
+
+    @pytest.mark.parametrize(
+        ("server", "expected"),
+        [
+            ("host", ("host", 3240)),
+            ("host:4000", ("host", 4000)),
+            ("[fe80::1]:4000", ("fe80::1", 4000)),
+            ("fe80::1", ("fe80::1", 3240)),
+            ("host:99999", ("host:99999", 3240)),
+        ],
+    )
+    def test_split_server(self, server, expected):
+        assert split_server(server) == expected
+
+    @pytest.mark.parametrize("host", ["host", "fe80::1"])
+    @pytest.mark.parametrize("port", [3240, 4000])
+    def test_format_and_split_round_trip(self, host, port):
+        assert split_server(format_server(host, port)) == (host, port)
+
+    @pytest.mark.parametrize(
+        "options",
+        [{"usbipd_server_port": 0}, {"devices": [{"name": "Stick", "port": 65536}]}],
+    )
+    def test_invalid_port_is_not_sent_to_supervisor(self, mocker, options):
+        request = mocker.patch("usbip_lib.config.supervisor_request")
+
+        result = set_app_config(options)
+
+        assert result["result"] == "error"
+        assert "between 1 and 65535" in result["message"]
+        request.assert_not_called()
+
+    def test_valid_ports_are_sent_to_supervisor(self, mocker):
+        request = mocker.patch(
+            "usbip_lib.config.supervisor_request", return_value={"result": "ok"}
+        )
+        options = {"usbipd_server_port": 4000, "devices": [{"port": 5000}]}
+
+        assert set_app_config(options)["result"] == "ok"
+        sent = request.call_args.args[2]["options"]
+        assert sent["usbipd_server_port"] == 4000
+        assert sent["devices"] == [{"port": 5000}]
 
 
 class TestSendHaNotification:

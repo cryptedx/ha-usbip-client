@@ -8,7 +8,13 @@ import logging
 import time
 import urllib.request
 
-from .config import get_app_state, restart_app, send_ha_notification, set_ha_state
+from .config import (
+    get_app_state,
+    get_device_server,
+    restart_app,
+    send_ha_notification,
+    set_ha_state,
+)
 from .constants import (
     APP_STABLE_SECONDS,
     COOLDOWN_SECONDS,
@@ -382,7 +388,6 @@ def find_unresolved_devices(config: dict, manifest: list[dict]) -> list[dict]:
     Returns:
         List of dicts with keys: name, server, device_or_bus_id.
     """
-    default_server = config.get("usbipd_server_address", "")
     resolved = {
         (dev.get("server", ""), dev.get("configured_as", "")) for dev in manifest
     }
@@ -392,7 +397,7 @@ def find_unresolved_devices(config: dict, manifest: list[dict]) -> list[dict]:
         if not isinstance(dev, dict):
             continue
         dev_or_bus = dev.get("device_or_bus_id", "")
-        server = dev.get("server") or default_server
+        server = get_device_server(config, dev)
         if not dev_or_bus or not server or (server, dev_or_bus) in resolved:
             continue
         unresolved.append(
@@ -422,14 +427,13 @@ def resolve_unresolved_devices(
 
     # Resolve only the unresolved devices, so the log does not report the
     # attached ones as "not found on server".
-    default_server = config.get("usbipd_server_address", "")
     wanted_config = {
         **config,
         "devices": [
             dev
             for dev in config.get("devices", [])
             if isinstance(dev, dict)
-            and (dev.get("server") or default_server, dev.get("device_or_bus_id", ""))
+            and (get_device_server(config, dev), dev.get("device_or_bus_id", ""))
             in wanted
         ],
     }
