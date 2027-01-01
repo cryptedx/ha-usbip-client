@@ -10,8 +10,14 @@ import sys
 import time
 
 from usbip_lib.config import get_app_config
+from usbip_lib.config import get_default_server
+from usbip_lib.config import get_port_errors
 from usbip_lib.config import get_unique_servers
-from usbip_lib.constants import LEFTOVER_RELEASE_SECONDS
+from usbip_lib.constants import (
+    LEFTOVER_RELEASE_SECONDS,
+    OPTIONS_READ_ATTEMPTS,
+    OPTIONS_READ_DELAY_SECONDS,
+)
 from usbip_lib.events import write_event
 from usbip_lib.logging_setup import setup_logging
 from usbip_lib.usbip import (
@@ -22,8 +28,19 @@ from usbip_lib.usbip import (
 )
 
 
+def read_options() -> dict:
+    """Read the app options; the Supervisor may not answer right away."""
+    for attempt in range(OPTIONS_READ_ATTEMPTS):
+        if attempt > 0:
+            time.sleep(OPTIONS_READ_DELAY_SECONDS)
+        config = get_app_config()
+        if config:
+            return config
+    return {}
+
+
 def main() -> int:
-    config = get_app_config()
+    config = read_options()
     log_level = config.get("log_level", "info")
     logger = setup_logging(log_level, name="init_devices")
 
@@ -37,11 +54,21 @@ def main() -> int:
     )
     logger.info("")
 
-    default_server = config.get("usbipd_server_address", "")
+    default_server = get_default_server(config)
     attach_delay = config.get("attach_delay", 2)
 
-    if not default_server:
-        logger.error("No usbipd_server_address configured.")
+    if not config:
+        logger.error("Could not read the app options from the Supervisor.")
+        return 1
+
+    # Servers and devices with an invalid port are left out below.
+    for error in get_port_errors(config):
+        logger.error("%s. Skipping it.", error)
+
+    # Collect unique server addresses
+    servers = get_unique_servers(config)
+    if not servers:
+        logger.error("No USB/IP server configured, neither global nor per device.")
         return 1
 
     logger.info("Attach delay between devices: %ds", attach_delay)
@@ -49,9 +76,6 @@ def main() -> int:
     # Start from a known state: nothing attached, every device on offer.
     if detach_leftover_ports():
         time.sleep(LEFTOVER_RELEASE_SECONDS)
-
-    # Collect unique server addresses
-    servers = get_unique_servers(config)
 
     logger.debug("Unique servers to discover: %s", ", ".join(servers))
 

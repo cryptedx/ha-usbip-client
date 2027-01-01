@@ -17,14 +17,18 @@ from gevent.pywsgi import WSGIServer
 from usbip_lib.config import (
     get_app_config,
     get_app_state,
+    get_default_server,
+    get_device_server,
     get_unique_servers,
     list_installed_apps,
     normalize_app_config,
     normalize_dependent_apps_config,
     normalize_notification_config,
+    resolve_server,
     restart_app,
     send_ha_notification,
     set_app_config,
+    split_server,
 )
 from usbip_lib.constants import (
     EVENTS_API_MAX_LIMIT,
@@ -58,12 +62,15 @@ from usbip_lib.usbip import (
     ping_server,
     resolve_device_id_to_bus_id,
     run_cmd,
+    same_device_id,
+    usbip_cmd,
 )
 
 # ---------------------------------------------------------------------------
 # Constants (WebUI-specific only)
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.0.10"
+OPTIONS_UNREADABLE = "Could not read the app options from the Supervisor."
+APP_VERSION = "1.1.0"
 LOG_BUFFER_MAX = 2000
 VALID_WEBUI_TABS = {
     "dashboard",
@@ -220,6 +227,19 @@ def _fetch_logs_direct() -> list[str]:
         return []
 
 
+def _resolve_request_servers(addresses: list[str], port: object) -> list[str]:
+    """Return the servers an API request means.
+
+    Without any port the configured default applies, as for configured devices.
+
+    Raises:
+        ValueError: A port is invalid.
+    """
+    default_port = get_app_config().get("usbipd_server_port")
+    port = None if port == "" else port
+    return [resolve_server(address, port, default_port) for address in addresses]
+
+
 def _classify_usbip_error(raw_error: str, server: str = "", target: str = "") -> str:
     """Convert low-level usbip errors to actionable user-facing messages."""
     error = (raw_error or "").strip()
@@ -231,7 +251,7 @@ def _classify_usbip_error(raw_error: str, server: str = "", target: str = "") ->
     if "timeout" in lowered:
         return (
             f"Timed out while contacting {server}. "
-            "Check server reachability and port 3240."
+            f"Check server reachability and port {split_server(server)[1]}."
         )
     if any(
         token in lowered
@@ -570,11 +590,16 @@ def api_discover():
     server = request.args.get("server", "").strip()
     if not server:
         return jsonify({"ok": False, "error": "server parameter required"}), 400
+    try:
+        [server] = _resolve_request_servers([server], request.args.get("port"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
     devices = parse_usbip_list(server)
     for d in devices:
         d["usb_name"] = lookup_usb_name(d.get("device_id", ""))
     write_event("discover", f"Discovered {len(devices)} device(s)", server=server)
-    return jsonify({"ok": True, "devices": devices, "server": server})
+    host, port = split_server(server)
+    return jsonify({"ok": True, "devices": devices, "server": host, "port": port})
 
 
 @app.route("/api/attach", methods=["POST"])
@@ -585,8 +610,11 @@ def api_attach():
     name = data.get("name", busid)
     if not server or not busid:
         return jsonify({"ok": False, "error": "server and busid required"}), 400
+    try:
+        [server] = _resolve_request_servers([server], data.get("port"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
 
-    # Pre-detach
     success = attach_device(server=server, bus_id=busid, device_name=name)
     detail = (
         "attached"
@@ -640,9 +668,11 @@ def api_detach_all():
 @app.route("/api/attach-all", methods=["POST"])
 def api_attach_all():
     config = get_app_config()
-    default_server = config.get("usbipd_server_address", "")
+    if not config:
+        return jsonify({"ok": False, "error": OPTIONS_UNREADABLE}), 503
     devices = config.get("devices", [])
     results = []
+    attached = parse_usbip_port()
 
     # Build discovery cache keyed by server
     discovery_cache: dict[str, list[dict]] = {}
@@ -650,20 +680,34 @@ def api_attach_all():
     for dev in devices:
         name = dev.get("name", "")
         dev_or_bus = dev.get("device_or_bus_id", "")
-        server = dev.get("server") or default_server
+        server = get_device_server(config, dev)
         if not dev_or_bus or not server:
             results.append(
                 {
                     "name": name,
                     "ok": False,
-                    "detail": "Missing config: server and device_or_bus_id are required",
+                    "detail": "Missing or invalid config: server and device_or_bus_id are required",
                 }
             )
             continue
 
+        # The server does not list attached devices, so look at the local ports.
+        by_id = is_device_id(dev_or_bus)
+        if any(
+            d["server"] == server
+            and (
+                same_device_id(d["device_id"], dev_or_bus)
+                if by_id
+                else d["remote_busid"] == dev_or_bus
+            )
+            for d in attached
+        ):
+            results.append({"name": name, "ok": True, "detail": "already attached"})
+            continue
+
         # Resolve device_id to bus_id if needed
         busid = dev_or_bus
-        if is_device_id(dev_or_bus):
+        if by_id:
             if server not in discovery_cache:
                 discovery_cache[server] = parse_usbip_list(server)
             resolved_busid = resolve_device_id_to_bus_id(
@@ -680,10 +724,9 @@ def api_attach_all():
                 continue
             busid = resolved_busid
 
-        run_cmd(["usbip", "detach", "-r", server, "-b", busid])
-        time.sleep(0.5)
+        host, port = split_server(server)
         rc, out, err = run_cmd(
-            ["usbip", "attach", "--remote", server, "--busid", busid]
+            usbip_cmd(port, "attach", "--remote", host, "--busid", busid)
         )
         ok = rc == 0
         results.append(
@@ -712,7 +755,7 @@ def api_attach_all():
 def api_diagnostics():
     """Return lightweight first-run diagnostics for dashboard visibility."""
     config = get_app_config()
-    default_server = config.get("usbipd_server_address", "").strip()
+    default_server = get_default_server(config)
 
     module_loaded = os.path.exists("/sys/module/vhci_hcd")
     cmd_rc, _, _ = run_cmd(["which", "usbip"], timeout=5)
@@ -746,6 +789,8 @@ def api_diagnostics():
 @app.route("/api/config")
 def api_config_get():
     config = get_app_config()
+    if not config:
+        return jsonify({"ok": False, "error": OPTIONS_UNREADABLE}), 503
     return jsonify({"ok": True, "config": config})
 
 
@@ -799,6 +844,8 @@ def api_config_set():
 @app.route("/api/config/backup")
 def api_config_backup():
     config = get_app_config()
+    if not config:
+        return jsonify({"ok": False, "error": OPTIONS_UNREADABLE}), 503
     return jsonify(config)
 
 
@@ -891,17 +938,22 @@ def api_scan():
         start_host = int(m.group(2))
         hosts = [f"{base}.{start_host + i}" for i in range(1, min(host_count - 1, 255))]
 
+    try:
+        servers = _resolve_request_servers(hosts[:254], data.get("port"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+
     results = []
 
-    def _probe(ip):
-        lat = ping_server(ip, timeout=1.5)
+    def _probe(server):
+        lat = ping_server(server, timeout=1.5)
         if lat is not None:
-            devs = parse_usbip_list(ip)
-            results.append({"server": ip, "latency_ms": lat, "devices": devs})
+            devs = parse_usbip_list(server)
+            results.append({"server": server, "latency_ms": lat, "devices": devs})
 
     threads = []
-    for ip in hosts[:254]:
-        t = threading.Thread(target=_probe, args=(ip,), daemon=True)
+    for server in servers:
+        t = threading.Thread(target=_probe, args=(server,), daemon=True)
         threads.append(t)
         t.start()
     for t in threads:
@@ -987,7 +1039,10 @@ def api_dependent_apps_save():
     apps_list = data.get("dependent_apps", [])
     if not isinstance(apps_list, list):
         apps_list = []
-    config, changed = normalize_dependent_apps_config(get_app_config())
+    config = get_app_config()
+    if not config:
+        return jsonify({"ok": False, "error": OPTIONS_UNREADABLE}), 503
+    config, changed = normalize_dependent_apps_config(config)
     config, notif_changed = normalize_notification_config(config)
     changed = changed or notif_changed
     if changed:

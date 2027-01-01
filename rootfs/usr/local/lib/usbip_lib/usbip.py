@@ -8,6 +8,7 @@ import socket
 import subprocess
 import time
 
+from .config import format_server, get_device_server, parse_port, split_server
 from .constants import (
     BLIND_DETACH_MAX_PORT,
     DEFAULT_ATTACH_DELAY,
@@ -18,6 +19,9 @@ from .constants import (
 )
 
 logger = logging.getLogger("usbip")
+
+# usbip reports a --tcp-port on stderr, ahead of any error.
+_TCP_PORT_INFO = re.compile(r'^usbip: info: using port \d+ \("\d+"\)\n?', re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -35,11 +39,21 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
     """
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
+        return r.returncode, r.stdout, _TCP_PORT_INFO.sub("", r.stderr)
     except subprocess.TimeoutExpired:
         return -1, "", "timeout"
     except Exception as e:
         return -1, "", str(e)
+
+
+def usbip_cmd(port: int, *args: str) -> list[str]:
+    """Build a usbip command that talks to a server on the given TCP port.
+
+    ``--tcp-port`` is a global option, so it has to precede the subcommand.
+    """
+    if port == USBIP_PORT:
+        return ["usbip", *args]
+    return ["usbip", "--tcp-port", str(port), *args]
 
 
 # ---------------------------------------------------------------------------
@@ -79,10 +93,12 @@ def _parse_usbip_port_output(out: str) -> list[dict]:
             continue
         if current:
             stripped = line.strip()
-            bm = re.search(r"usbip://([^/]+)/([^\s]+)", stripped)
+            bm = re.search(r"usbip://([^/]+?)(?::(\d+))?/([^\s]+)", stripped)
             if bm:
-                current["server"] = bm.group(1).split(":")[0]
-                current["remote_busid"] = bm.group(2)
+                current["server"] = format_server(
+                    bm.group(1), parse_port(bm.group(2)) or USBIP_PORT
+                )
+                current["remote_busid"] = bm.group(3)
                 # "cafe:3240" in the URL is a host and port, not a device ID.
                 continue
             dm = re.search(r"([0-9a-fA-F]{4}:[0-9a-fA-F]{4})", stripped)
@@ -97,12 +113,13 @@ def parse_usbip_list(server: str) -> list[dict]:
     """Parse ``usbip list -r <server>`` into structured data.
 
     Args:
-        server: Remote USB/IP server address.
+        server: Remote USB/IP server, ``host`` or ``host:port``.
 
     Returns:
         List of dicts with keys: busid, name, device_id, server.
     """
-    rc, out, _ = run_cmd(["usbip", "list", "-r", server])
+    host, port = split_server(server)
+    rc, out, _ = run_cmd(usbip_cmd(port, "list", "-r", host))
     if rc != 0:
         return []
     return _parse_usbip_list_output(out, server)
@@ -183,6 +200,11 @@ def is_device_id(value: str) -> bool:
     return bool(re.match(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$", value))
 
 
+def same_device_id(first: str, second: str) -> bool:
+    """Compare two USB device IDs; the case of the hex digits does not matter."""
+    return first.lower() == second.lower()
+
+
 def resolve_device_id_to_bus_id(
     server: str, device_id: str, discovery_data: list[dict]
 ) -> str | None:
@@ -197,7 +219,7 @@ def resolve_device_id_to_bus_id(
         The bus_id string, or None if not found.
     """
     for entry in discovery_data:
-        if entry["server"] == server and entry["device_id"] == device_id:
+        if entry["server"] == server and same_device_id(entry["device_id"], device_id):
             return entry["busid"]
     return None
 
@@ -205,10 +227,8 @@ def resolve_device_id_to_bus_id(
 # ---------------------------------------------------------------------------
 # Network
 # ---------------------------------------------------------------------------
-def ping_server(
-    host: str, port: int = USBIP_PORT, timeout: float = 2.0
-) -> float | None:
-    """TCP connect probe to a USB/IP server.
+def ping_server(server: str, timeout: float = 2.0) -> float | None:
+    """TCP connect probe to a USB/IP server, ``host`` or ``host:port``.
 
     Returns:
         Latency in milliseconds, or None if unreachable.
@@ -217,7 +237,7 @@ def ping_server(
         start = time.monotonic()
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
-        s.connect((host, port))
+        s.connect(split_server(server))
         latency = (time.monotonic() - start) * 1000
         s.close()
         return round(latency, 1)
@@ -276,7 +296,7 @@ def discover_devices(servers: list[str]) -> list[dict]:
     """Discover available USB devices from all given servers.
 
     Args:
-        servers: List of server IP addresses.
+        servers: List of servers, ``host`` or ``host:port``.
 
     Returns:
         List of dicts with keys: server, busid, name, device_id.
@@ -307,11 +327,11 @@ def attach_device(
 ) -> bool:
     """Attach a single USB/IP device with retry logic.
 
-    Pre-detaches the device first, then attempts to attach up to *retries*
-    times with *delay* seconds between attempts.
+    Attempts to attach up to *retries* times with *delay* seconds between
+    attempts.
 
     Args:
-        server: Remote server address.
+        server: Remote server, ``host`` or ``host:port``.
         bus_id: Bus ID on the remote server (e.g., ``1-1.4``).
         device_name: Human-readable name for logging.
         retries: Maximum number of attach attempts.
@@ -321,15 +341,15 @@ def attach_device(
         True if successfully attached.
     """
     label = f"{device_name} ({bus_id})" if device_name else bus_id
-
-    # Pre-detach (ignore errors — device may not be attached)
-    run_cmd(["usbip", "detach", "-r", server, "-b", bus_id])
+    host, port = split_server(server)
 
     for attempt in range(1, retries + 1):
         logger.debug(
             "Attaching %s from %s — attempt %d/%d", label, server, attempt, retries
         )
-        rc, _, err = run_cmd(["usbip", "attach", "--remote", server, "--busid", bus_id])
+        rc, _, err = run_cmd(
+            usbip_cmd(port, "attach", "--remote", host, "--busid", bus_id)
+        )
         if rc == 0:
             logger.info("Successfully attached: %s from %s", label, server)
             return True
@@ -459,7 +479,6 @@ def build_device_manifest(config: dict, discovery_data: list[dict]) -> list[dict
         retries. A device ID the server does not offer is left out; the monitor
         finds it again with ``find_unresolved_devices``.
     """
-    default_server = config.get("usbipd_server_address", "")
     attach_delay = config.get("attach_delay", DEFAULT_ATTACH_DELAY)
     devices = config.get("devices", [])
     manifest: list[dict] = []
@@ -467,7 +486,7 @@ def build_device_manifest(config: dict, discovery_data: list[dict]) -> list[dict
     for i, dev in enumerate(devices):
         name = dev.get("name", f"Device {i}")
         dev_or_bus = dev.get("device_or_bus_id", "")
-        server = dev.get("server") or default_server
+        server = get_device_server(config, dev)
 
         if not dev_or_bus:
             logger.warning(
@@ -476,7 +495,9 @@ def build_device_manifest(config: dict, discovery_data: list[dict]) -> list[dict
             continue
 
         if not server:
-            logger.warning("Device %d (%s): no server configured, skipping", i, name)
+            logger.warning(
+                "Device %d (%s): no valid server configured, skipping", i, name
+            )
             continue
 
         # Resolve device_id → bus_id

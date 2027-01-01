@@ -8,8 +8,15 @@ import logging
 import time
 import urllib.request
 
-from .config import get_app_state, restart_app, send_ha_notification, set_ha_state
+from .config import (
+    get_app_state,
+    get_device_server,
+    restart_app,
+    send_ha_notification,
+    set_ha_state,
+)
 from .constants import (
+    APP_INCONCLUSIVE_SECONDS,
     APP_STABLE_SECONDS,
     COOLDOWN_SECONDS,
     FLAP_CLEAR_STABLE_SECONDS,
@@ -30,6 +37,7 @@ from .usbip import (
     is_device_id,
     parse_usbip_list,
     resolve_device_id_to_bus_id,
+    same_device_id,
     write_device_manifest,
 )
 
@@ -64,6 +72,14 @@ _recovery_state: dict[str, dict] = {}
 # safely act on it.
 RESTARTABLE_APP_STATES: frozenset[str] = frozenset({"error", "stopped"})
 
+# States that say nothing about whether the app is down, unless they last: not
+# readable, starting, or stopping.
+INCONCLUSIVE_APP_STATES: frozenset[str] = frozenset({"unknown", "startup", "stopping"})
+_app_inconclusive_since: dict[str, float] = {}
+_app_unreadable: set[str] = set()
+
+_FLAP_LEVELS = ("none", "warning", "critical")
+
 
 def is_on_cooldown(device_key: str) -> bool:
     """Check if a device notification is within the cooldown window."""
@@ -89,6 +105,8 @@ def clear_flapping_state() -> None:
 def clear_app_health_state() -> None:
     """Reset dependent app health state cache (useful for testing)."""
     _app_health_prev.clear()
+    _app_unreadable.clear()
+    _app_inconclusive_since.clear()
     _app_restart_outcome_prev.clear()
     _app_restart_counts.clear()
     _app_started_since.clear()
@@ -170,12 +188,14 @@ def record_flapping_recovery(device_key: str, now: float | None = None) -> dict 
         new_level = "warning"
     else:
         new_level = "none"
+    # Only evaluate_flapping_clear lowers the level, so that it is reported.
+    new_level = max(previous_level, new_level, key=_FLAP_LEVELS.index)
 
     state["recoveries"] = recoveries
     state["last_recovery_ts"] = now_ts
     state["level"] = new_level
 
-    if new_level == previous_level or new_level == "none":
+    if new_level == previous_level:
         return None
 
     return {
@@ -262,7 +282,7 @@ def find_missing_devices(manifest: list[dict], attached: list[dict]) -> list[dic
         if attached_id is None or (
             attached_id
             and is_device_id(wanted_id)
-            and attached_id.lower() != wanted_id.lower()
+            and not same_device_id(attached_id, wanted_id)
         ):
             missing.append(dev)
     return missing
@@ -285,7 +305,10 @@ def _locate_device(device: dict, manifest: list[dict], logger: logging.Logger) -
     server = device["server"]
     old_bus_id = device["bus_id"]
     offered = parse_usbip_list(server)
-    if any(d["busid"] == old_bus_id and d["device_id"] == device_id for d in offered):
+    if any(
+        d["busid"] == old_bus_id and same_device_id(d["device_id"], device_id)
+        for d in offered
+    ):
         return True
 
     # A port configured by bus ID belongs to that entry, whatever is in it.
@@ -382,7 +405,6 @@ def find_unresolved_devices(config: dict, manifest: list[dict]) -> list[dict]:
     Returns:
         List of dicts with keys: name, server, device_or_bus_id.
     """
-    default_server = config.get("usbipd_server_address", "")
     resolved = {
         (dev.get("server", ""), dev.get("configured_as", "")) for dev in manifest
     }
@@ -392,7 +414,7 @@ def find_unresolved_devices(config: dict, manifest: list[dict]) -> list[dict]:
         if not isinstance(dev, dict):
             continue
         dev_or_bus = dev.get("device_or_bus_id", "")
-        server = dev.get("server") or default_server
+        server = get_device_server(config, dev)
         if not dev_or_bus or not server or (server, dev_or_bus) in resolved:
             continue
         unresolved.append(
@@ -403,6 +425,90 @@ def find_unresolved_devices(config: dict, manifest: list[dict]) -> list[dict]:
             }
         )
     return unresolved
+
+
+def _config_for_devices(config: dict, devices: list[dict]) -> dict:
+    """Reduce the config to the given entries of ``find_unresolved_devices``."""
+    wanted = {(dev["server"], dev["device_or_bus_id"]) for dev in devices}
+    return {
+        **config,
+        "devices": [
+            dev
+            for dev in config.get("devices", [])
+            if isinstance(dev, dict)
+            and (get_device_server(config, dev), dev.get("device_or_bus_id", ""))
+            in wanted
+        ],
+    }
+
+
+def adopt_attached_devices(
+    config: dict, manifest: list[dict], attached: list[dict], logger: logging.Logger
+) -> list[dict]:
+    """Recognize devices that are attached, but not from the expected port.
+
+    A device configured by device ID can be attached by hand while the monitor
+    still looks for it at its old port, or waits for the server to offer it. The
+    server does not offer an attached device, so only the local ports show it.
+
+    Returns:
+        The manifest with the ports the devices are attached from.
+    """
+    missing = find_missing_devices(manifest, attached)
+    missing_entries = {id(dev) for dev in missing}
+    # Ports in use by another entry, and ports configured by bus ID.
+    taken = {
+        (dev.get("server", ""), dev.get("bus_id", ""))
+        for dev in manifest
+        if id(dev) not in missing_entries
+        or not is_device_id(dev.get("configured_as", ""))
+    }
+    free = [
+        {
+            "server": dev["server"],
+            "busid": dev["remote_busid"],
+            "device_id": dev["device_id"],
+        }
+        for dev in attached
+        if dev.get("device_id")
+        and (dev.get("server", ""), dev.get("remote_busid", "")) not in taken
+    ]
+
+    adopted = []
+    for dev in missing:
+        device_id = dev.get("configured_as", "")
+        if not is_device_id(device_id):
+            continue
+        bus_id = resolve_device_id_to_bus_id(dev["server"], device_id, free)
+        if bus_id:
+            dev["bus_id"] = bus_id
+            free = [
+                d for d in free if (d["server"], d["busid"]) != (dev["server"], bus_id)
+            ]
+            adopted.append(dev)
+
+    found = [
+        dev
+        for dev in find_unresolved_devices(config, manifest)
+        if is_device_id(dev["device_or_bus_id"])
+        and resolve_device_id_to_bus_id(dev["server"], dev["device_or_bus_id"], free)
+    ]
+    if found:
+        added = build_device_manifest(_config_for_devices(config, found), free)
+        manifest = manifest + added
+        adopted += added
+
+    if adopted:
+        write_device_manifest(manifest)
+        for dev in adopted:
+            logger.info(
+                "%s (%s) is attached from %s on %s.",
+                dev.get("name", dev["bus_id"]),
+                dev["configured_as"],
+                dev["bus_id"],
+                dev["server"],
+            )
+    return manifest
 
 
 def resolve_unresolved_devices(
@@ -416,23 +522,12 @@ def resolve_unresolved_devices(
     Returns:
         The manifest, extended by the devices the servers offer again.
     """
-    wanted = {(dev["server"], dev["device_or_bus_id"]) for dev in unresolved}
     servers = sorted({dev["server"] for dev in unresolved})
     discovery_data = discover_devices(servers)
 
     # Resolve only the unresolved devices, so the log does not report the
     # attached ones as "not found on server".
-    default_server = config.get("usbipd_server_address", "")
-    wanted_config = {
-        **config,
-        "devices": [
-            dev
-            for dev in config.get("devices", [])
-            if isinstance(dev, dict)
-            and (dev.get("server") or default_server, dev.get("device_or_bus_id", ""))
-            in wanted
-        ],
-    }
+    wanted_config = _config_for_devices(config, unresolved)
     # The bus ID of an entry configured by device ID may be out of date, so it
     # does not keep another device from that port.
     known = {
@@ -742,7 +837,8 @@ def check_dependent_app_health(
         now: Optional monotonic timestamp override for tests.
 
     Returns:
-        Names of the apps the monitor stopped restarting.
+        Names of the apps the monitor stopped restarting, or whose state has been
+        unreadable, starting or stopping for ``APP_INCONCLUSIVE_SECONDS``.
     """
     unavailable = unavailable_devices or set()
     now_ts = time.monotonic() if now is None else now
@@ -768,6 +864,24 @@ def check_dependent_app_health(
             # ``unknown`` means the state could not be read; it does not end a
             # stable run.
             _app_started_since.pop(slug, None)
+
+        if state == "unknown":
+            if slug not in _app_unreadable:
+                _app_unreadable.add(slug)
+                logger.warning("Could not read the state of %s (%s).", name, slug)
+        else:
+            _app_unreadable.discard(slug)
+
+        overdue = False
+        if state in INCONCLUSIVE_APP_STATES:
+            since = _app_inconclusive_since.setdefault(slug, now_ts)
+            overdue = now_ts - since >= APP_INCONCLUSIVE_SECONDS
+            if not overdue:
+                if slug in _app_gave_up:
+                    given_up.append(name)
+                continue
+        else:
+            _app_inconclusive_since.pop(slug, None)
 
         if state != "started" and prev == "started":
             logger.warning("Dependent app %s (%s) is %s", name, slug, state)
@@ -858,7 +972,7 @@ def check_dependent_app_health(
                     )
                 _app_restart_outcome_prev[slug] = bool(restart_result)
 
-        if slug in _app_gave_up:
+        if overdue or slug in _app_gave_up:
             given_up.append(name)
         _app_health_prev[slug] = state
 

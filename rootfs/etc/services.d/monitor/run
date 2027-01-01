@@ -21,6 +21,7 @@ from usbip_lib.constants import RECOVERY_SLOW_INTERVAL_SECONDS
 from usbip_lib.events import write_event
 from usbip_lib.logging_setup import setup_logging
 from usbip_lib.monitor import (
+    adopt_attached_devices,
     attempt_reattach,
     check_dependent_app_health,
     clear_recovery_state,
@@ -80,6 +81,10 @@ def main() -> int:
             # Read manifest to know expected devices
             manifest = read_device_manifest()
 
+            # Get currently attached devices
+            attached = parse_usbip_port()
+            manifest = adopt_attached_devices(config, manifest, attached, logger)
+
             # Devices the server did not offer when the manifest was built
             unresolved = find_unresolved_devices(config, manifest)
             due = [
@@ -87,6 +92,9 @@ def main() -> int:
             ]
             if due:
                 manifest = resolve_unresolved_devices(config, manifest, due, logger)
+                # Asking the servers can take a while, so look at the ports again.
+                attached = parse_usbip_port()
+                manifest = adopt_attached_devices(config, manifest, attached, logger)
                 unresolved = find_unresolved_devices(config, manifest)
                 still_unresolved = {unresolved_device_key(d) for d in unresolved}
                 for dev in due:
@@ -115,8 +123,6 @@ def main() -> int:
                             notification_type="reattach_failed",
                         )
 
-            # Get currently attached devices
-            attached = parse_usbip_port()
             logger.debug(
                 "Monitor check: %d expected, %d attached",
                 len(manifest), len(attached),

@@ -586,9 +586,10 @@ async function attachSingle() {
     const server = document.getElementById('attach-server').value.trim();
     const busid = document.getElementById('attach-busid').value.trim();
     const name = document.getElementById('attach-name').value.trim() || busid;
+    const port = readServerPort(document.getElementById('attach-port'));
     if (!server || !busid) { toast('Server and Bus ID required', 'warn'); return; }
 
-    const data = await api('/api/attach', { method: 'POST', body: JSON.stringify({ server, busid, name }) });
+    const data = await api('/api/attach', { method: 'POST', body: JSON.stringify({ server, port, busid, name }) });
     const detail = data.error || data.detail || 'unknown error';
     toast(data.ok ? `Attached ${name}` : `Failed: ${detail}`, data.ok ? '' : 'error');
     refreshDevices();
@@ -623,13 +624,14 @@ async function detachAll() {
 async function discoverDevices() {
     const server = document.getElementById('discover-server').value.trim();
     if (!server) { toast('Enter a server IP', 'warn'); return; }
+    const port = readServerPort(document.getElementById('discover-port')) ?? '';
 
     const tbody = document.getElementById('discover-body');
     tbody.innerHTML = '<tr><td colspan="5" class="dim"><span class="spinner"></span> Discovering...</td></tr>';
 
-    const data = await api(`/api/discover?server=${encodeURIComponent(server)}`);
+    const data = await api(`/api/discover?server=${encodeURIComponent(server)}&port=${port}`);
     if (!data.ok || !data.devices || data.devices.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="dim">No devices found</td></tr>';
+        tbody.innerHTML = `<tr><td colspan="5" class="dim">${esc(data.error || 'No devices found')}</td></tr>`;
         return;
     }
     tbody.innerHTML = data.devices.map(d => `<tr>
@@ -637,12 +639,13 @@ async function discoverDevices() {
     <td>${esc(d.name)}</td>
     <td>${esc(d.device_id)}</td>
     <td class="dim">${esc(d.usb_name || '-')}</td>
-    <td><button class="btn btn-xs quick-attach" data-server="${escAttr(d.server)}" data-busid="${escAttr(d.busid)}" data-name="${escAttr(d.name)}">▶ ATTACH</button></td>
+    <td><button class="btn btn-xs quick-attach" data-server="${escAttr(data.server)}" data-server-port="${escAttr(data.port)}" data-busid="${escAttr(d.busid)}" data-name="${escAttr(d.name)}">▶ ATTACH</button></td>
   </tr>`).join('');
 }
 
-function quickAttach(server, busid, name) {
+function quickAttach(server, port, busid, name) {
     document.getElementById('attach-server').value = server;
+    document.getElementById('attach-port').value = port;
     document.getElementById('attach-busid').value = busid;
     document.getElementById('attach-name').value = name;
     // Switch to devices tab
@@ -653,11 +656,12 @@ function quickAttach(server, busid, name) {
 async function scanNetwork() {
     const subnet = document.getElementById('scan-subnet').value.trim();
     if (!subnet) { toast('Enter a subnet', 'warn'); return; }
+    const port = readServerPort(document.getElementById('scan-port'));
 
     const el = document.getElementById('scan-results');
     el.innerHTML = '<span class="spinner"></span> Scanning... (this may take a moment)';
 
-    const data = await api('/api/scan', { method: 'POST', body: JSON.stringify({ subnet }) });
+    const data = await api('/api/scan', { method: 'POST', body: JSON.stringify({ subnet, port }) });
     if (!data.ok) {
         el.innerHTML = `<span class="dim">Error: ${esc(data.error || 'unknown')}</span>`;
         return;
@@ -843,6 +847,7 @@ async function loadConfig(forceReload = false) {
 
     document.getElementById('cfg-log-level').value = cfg.log_level || 'info';
     document.getElementById('cfg-server').value = cfg.usbipd_server_address || '';
+    document.getElementById('cfg-server-port').value = cfg.usbipd_server_port ?? '';
     document.getElementById('cfg-delay').value = cfg.attach_delay ?? 2;
 
     // Populate discover server field too
@@ -852,6 +857,8 @@ async function loadConfig(forceReload = false) {
     // Populate attach server field
     const attSrv = document.getElementById('attach-server');
     if (!attSrv.value) attSrv.value = cfg.usbipd_server_address || '';
+
+    updatePortPlaceholders(cfg);
 
     // Populate scan subnet
     const scanSub = document.getElementById('scan-subnet');
@@ -863,7 +870,7 @@ async function loadConfig(forceReload = false) {
     // Devices
     const container = document.getElementById('cfg-devices-list');
     container.innerHTML = '';
-    (cfg.devices || []).forEach(d => addDeviceRow(d.name, d.device_or_bus_id, d.server || ''));
+    (cfg.devices || []).forEach(d => addDeviceRow(d.name, d.device_or_bus_id, d.server || '', d.port ?? ''));
 
     // Monitoring settings
     const monInterval = document.getElementById('cfg-monitor-interval');
@@ -903,7 +910,7 @@ async function loadConfig(forceReload = false) {
     }
 }
 
-function addDeviceRow(name = '', devId = '', server = '') {
+function addDeviceRow(name = '', devId = '', server = '', port = '') {
     const container = document.getElementById('cfg-devices-list');
     const row = document.createElement('div');
     row.className = 'device-row';
@@ -911,6 +918,7 @@ function addDeviceRow(name = '', devId = '', server = '') {
     <input type="text" placeholder="Name" value="${escAttr(name)}" class="cfg-dev-name">
     <input type="text" placeholder="Device/Bus ID" value="${escAttr(devId)}" class="cfg-dev-id">
     <input type="text" placeholder="Server (optional)" value="${escAttr(server)}" class="cfg-dev-server">
+    <input type="number" min="1" max="65535" placeholder="Port (optional)" value="${escAttr(port)}" class="cfg-dev-port">
     <button class="btn btn-xs btn-error" onclick="this.parentElement.remove()">✕</button>
   `;
     container.appendChild(row);
@@ -974,7 +982,26 @@ function readIntegerConfig(id, fallback) {
     return Number.isInteger(value) ? value : fallback;
 }
 
+// An empty port field means the configured default port.
+function updatePortPlaceholders(cfg) {
+    ['discover-port', 'attach-port', 'scan-port'].forEach(id => {
+        document.getElementById(id).placeholder = cfg.usbipd_server_port ?? 3240;
+    });
+}
+
+// The API rejects invalid ports, so pass them on. The value of a number input
+// is empty while it holds text that is not a number.
+function readServerPort(input) {
+    if (input?.validity?.badInput) return 'invalid';
+    const value = input ? input.value.trim() : '';
+    return value ? Number(value) : null;
+}
+
 async function saveConfig() {
+    if (!currentConfig) {
+        toast('Config is not loaded. Reload it before saving.', 'error');
+        return;
+    }
     const devices = [];
     document.querySelectorAll('#cfg-devices-list .device-row').forEach(row => {
         const nameInput = row.querySelector('.cfg-dev-name');
@@ -985,9 +1012,11 @@ async function saveConfig() {
         const name = nameInput.value.trim();
         const id = idInput.value.trim();
         const server = serverInput ? serverInput.value.trim() : '';
+        const port = readServerPort(row.querySelector('.cfg-dev-port'));
         if (name || id) {
             const dev = { name: name || id, device_or_bus_id: id };
             if (server) dev.server = server;
+            if (port !== null) dev.port = port;
             devices.push(dev);
         }
     });
@@ -1020,16 +1049,21 @@ async function saveConfig() {
         post_reattach_actions: getPostReattachActionsFromForm(),
         devices,
     };
+    const serverPort = readServerPort(document.getElementById('cfg-server-port'));
+    if (serverPort !== null) config.usbipd_server_port = serverPort;
 
     // Preserve dependent_apps from current config (saved separately)
     const curCfg = await api('/api/config');
-    if (curCfg.ok && curCfg.config) {
-        config.dependent_apps = curCfg.config.dependent_apps || [];
+    if (!curCfg.ok || !curCfg.config) {
+        toast(`Save failed: ${curCfg.error || 'could not read the current config'}`, 'error');
+        return;
     }
+    config.dependent_apps = curCfg.config.dependent_apps || [];
 
     const data = await api('/api/config', { method: 'POST', body: JSON.stringify(config) });
     if (data.ok) {
         currentConfig = { ...(currentConfig || {}), ...config };
+        updatePortPlaceholders(config);
         toast('Configuration saved! Restart app to apply.');
     } else {
         const detail = data.detail || data.error || data.response?.message || 'unknown error';
@@ -1039,6 +1073,10 @@ async function saveConfig() {
 
 async function backupConfig() {
     const data = await api('/api/config/backup');
+    if (data.ok === false) {
+        toast(`Backup failed: ${data.error || 'unknown error'}`, 'error');
+        return;
+    }
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1107,6 +1145,7 @@ function handleDynamicAction(event) {
     if (quickAttachButton) {
         quickAttach(
             quickAttachButton.dataset.server || '',
+            quickAttachButton.dataset.serverPort || '',
             quickAttachButton.dataset.busid || '',
             quickAttachButton.dataset.name || '',
         );
@@ -1271,6 +1310,10 @@ function applyAppSelection() {
 }
 
 async function saveDependentApps() {
+    if (!currentConfig) {
+        toast('Config is not loaded. Reload it before saving.', 'error');
+        return;
+    }
     const data = await api('/api/dependent-apps', {
         method: 'POST',
         body: JSON.stringify({ dependent_apps: _selectedDependentApps }),

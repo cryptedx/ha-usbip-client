@@ -58,6 +58,7 @@ For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
 
 - **log_level**: Optional log verbosity. Default `info`. Allowed: `trace`, `debug`, `info`, `notice`, `warning`, `error`, `fatal`.
 - **usbipd_server_address**: IP address of the USB/IP server.
+- **usbipd_server_port**: Optional TCP port of the USB/IP server. Default `3240`, range `1-65535`. It also applies to devices with their own `server`, unless they set `port`.
 - **attach_delay**: Optional delay between attachment attempts. Default `2`, range `0-30`.
 - **monitor_interval**: Optional health check interval. Default `30`, range `10-300`.
 - **reattach_retries**: Optional reattach retries. Default `3`, range `0-10`; `0` disables automatic reattach attempts.
@@ -66,11 +67,13 @@ For the app publishing workflow see [docs/publishing.md](docs/publishing.md).
   - **devices**: Names of the devices this app uses, spelled exactly like `name` in the `devices` option below. After a reattach, the app restarts only if one of these devices came back. Without this list, the app restarts after every reattach. If a listed name is not a configured device, the app also restarts after every reattach and the log shows a warning. Set this list in the app options; the WebUI keeps it but does not edit it.
 - **post_reattach_actions**: Optional HTTP actions after a successful device reattach. Supports `GET` and `POST`; timeout is capped at `3` seconds. Configure these in the WebUI Configuration tab or Home Assistant app options.
 - **Recovery limits**: A lost device is retried in 3 monitor cycles, then every 5 minutes. An unhealthy dependent app is restarted in at most 3 monitor cycles until it has run for 5 minutes again; an app with a `devices` list is not restarted while one of those devices is not attached.
-- **Problem sensor**: The monitor publishes `binary_sensor.usbip_client_problem`. It is `on` while a configured device is not attached or a dependent app was given up on; the attributes `devices_not_attached`, `devices_not_offered_by_server` and `apps_not_restarted` name them. The entity is set through the Home Assistant API, so it has no settings page and reappears within one monitor cycle after a Home Assistant restart.
+- **Problem sensor**: The monitor publishes `binary_sensor.usbip_client_problem`. It is `on` while a configured device is not attached or a dependent app was given up on, or has been unreadable, starting or stopping for 5 minutes; the attributes `devices_not_attached`, `devices_not_offered_by_server` and `apps_not_restarted` name them. The entity is set through the Home Assistant API, so it has no settings page and reappears within one monitor cycle after a Home Assistant restart.
 - **Recommended for dependent apps**: Let USB/IP Client manage dependent apps and disable **Start on boot** and **Watchdog** for each of them in Home Assistant.
 - **devices**: Device list containing:
   - **name**: Display name.
   - **device_or_bus_id**: Bus ID (`1-1.1.3`) or USB device ID (`0658:0200`). A device ID is found again when the device moves to another port of the server. If the server has several devices with the same device ID, use the bus ID: by device ID the app may attach the other one.
+  - **server**: Optional address of another USB/IP server for this device. Default `usbipd_server_address`.
+  - **port**: Optional TCP port of the USB/IP server for this device. Default `usbipd_server_port`. Devices on the same host but different ports belong to different servers. The app shows a server on a port other than `3240` as `host:port`. A server address may also be written that way; `port` wins over a port in the address, which wins over `usbipd_server_port`.
 
 Example:
 
@@ -100,6 +103,10 @@ devices:
     device_or_bus_id: "1-1.1.3"
   - name: "Z-Wave Stick"
     device_or_bus_id: "1-1.2"
+  - name: "Smart Meter Reader"
+    device_or_bus_id: "1-1"
+    server: "192.168.1.45"
+    port: 3241
 ```
 
 ## Usage

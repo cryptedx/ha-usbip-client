@@ -20,7 +20,7 @@
 │  ██╗   ██╗███████╗██████╗ /IP       │
 │  ██║   ██║██╔════╝██╔══██╗  CLIENT  │
 │  ██║   ██║███████╗██████╔╝ ───────  │
-│  ██║   ██║╚════██║██╔══██╗  v1.0.10 │
+│  ██║   ██║╚════██║██╔══██╗  v1.1.0  │
 │  ╚██████╔╝███████║██████╔╝          │
 │   ╚═════╝ ╚══════╝╚═════╝           │
 ╰──────────────────────────────────────╯</pre
@@ -187,6 +187,14 @@
                 id="attach-server"
                 placeholder="192.168.1.44"
               />
+              <label>Port:</label>
+              <input
+                type="number"
+                id="attach-port"
+                min="1"
+                max="65535"
+                placeholder="3240"
+              />
               <label>Bus ID:</label>
               <input type="text" id="attach-busid" placeholder="1-1.2" />
               <label>Name:</label>
@@ -211,6 +219,14 @@
                 type="text"
                 id="discover-server"
                 placeholder="192.168.1.44"
+              />
+              <label>Port:</label>
+              <input
+                type="number"
+                id="discover-port"
+                min="1"
+                max="65535"
+                placeholder="3240"
               />
               <button class="btn btn-sm" onclick="discoverDevices()">
                 ⌕ DISCOVER
@@ -246,6 +262,14 @@
                 type="text"
                 id="scan-subnet"
                 placeholder="192.168.1.0/24"
+              />
+              <label>Port:</label>
+              <input
+                type="number"
+                id="scan-port"
+                min="1"
+                max="65535"
+                placeholder="3240"
               />
               <button class="btn btn-sm" onclick="scanNetwork()">⌕ SCAN</button>
             </div>
@@ -407,6 +431,16 @@
               <div class="form-group">
                 <label>Server Address:</label>
                 <input type="text" id="cfg-server" placeholder="192.168.1.44" />
+              </div>
+              <div class="form-group">
+                <label>Server Port:</label>
+                <input
+                  type="number"
+                  id="cfg-server-port"
+                  min="1"
+                  max="65535"
+                  placeholder="3240"
+                />
               </div>
               <div class="form-group">
                 <label>Attach Delay (s):</label>

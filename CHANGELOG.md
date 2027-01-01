@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+
+## [1.1.0] - 2027-01-01
+
+This release also contains the changes listed under [1.0.11](https://github.com/cryptedx/ha-usbip-client/blob/v1.1.0/CHANGELOG.md#1011---2026-12-28), which was not published on its own: several fixes and a Flask security update.
+
+### Added
+
+- **Server port**: The USB/IP server may listen on another TCP port than `3240`. Set `usbipd_server_port` for all devices or `port` for a single one. The WebUI has a port field next to each server address and shows a server on another port as `host:port`. Without these options nothing changes. Thanks to Pavel Mixán (@paulismix) for this contribution (#24).
+
+## [1.0.11] - 2026-12-28
+
+### Fixed
+
+- **Device attached by hand at another port**: A device configured by device ID that was attached from the WebUI while the monitor looked for it at its old port, or waited for the server to offer it, was reported as missing until the app was restarted. The monitor now recognizes it.
+- Device IDs are matched regardless of upper and lower case.
+- **Options lost after a short Supervisor outage**: If the Supervisor did not answer while the configuration was saved, the list of dependent apps was saved empty. The WebUI now reports the error and saves nothing. The same applies to a backup.
+- **App did not start while the Supervisor was busy**: The app options are now read again up to 10 times. A server address per device is enough; the global address may be empty.
+- **False "Dependent App Down" notifications**: An app that is starting or stopping, or whose state cannot be read, is reported as down only if that lasts 5 minutes. The problem sensor then names it as well.
+- **Repeated restarts of slow apps**: The app now waits long enough for the Supervisor to confirm the restart of a dependent app that needs more than 60 seconds to start.
+- The flapping warning on the dashboard disappears once the device has been stable for 15 minutes; it could stay forever.
+- "Attach all" reports devices that are already attached as such instead of as failed.
+
+### Security
+
+- Flask updated from 3.1.0 to 3.1.3 (CVE-2025-47278, CVE-2026-27205). The WebUI uses neither of the affected features (sessions, fallback keys).
+
 ## [1.0.10] - 2026-12-26
 
 ### Fixed

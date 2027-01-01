@@ -33,6 +33,11 @@ FLAP_CLEAR_STABLE_SECONDS = 900
 RECOVERY_FAST_CYCLES = 3
 RECOVERY_SLOW_INTERVAL_SECONDS = 300
 APP_STABLE_SECONDS = 300
+# An app that is not readable, starting or stopping for this long counts as down.
+APP_INCONCLUSIVE_SECONDS = 300
+# The Supervisor answers a restart only once the app has started, which it waits
+# up to 120 seconds for.
+APP_RESTART_TIMEOUT_SECONDS = 150
 # Time the server gets to offer a device again after its port was detached.
 LEFTOVER_RELEASE_SECONDS = 3
 STATUS_ENTITY_ID = "binary_sensor.usbip_client_problem"
@@ -45,6 +50,8 @@ USB_IDS_FILE = "/usr/share/hwdata/usb.ids"
 # Home Assistant Supervisor
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 SUPERVISOR_URL = os.environ.get("SUPERVISOR_URL", "http://supervisor")
+OPTIONS_READ_ATTEMPTS = 10
+OPTIONS_READ_DELAY_SECONDS = 3
 
 # USB/IP defaults
 DEFAULT_ATTACH_DELAY = 2

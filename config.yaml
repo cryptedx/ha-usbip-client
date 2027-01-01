@@ -1,6 +1,6 @@
 name: "HA USB/IP Client"
 description: "A USB/IP client to connect to an existing USB/IP server and access remote USB devices."
-version: "1.0.10"
+version: "1.1.0"
 slug: "ha_usbip_client"
 icon: "icon.png"
 arch:
@@ -59,6 +59,7 @@ options:
 schema:
   log_level: list(trace|debug|info|notice|warning|error|fatal)
   usbipd_server_address: str
+  usbipd_server_port: port?
   attach_delay: "int(0,30)?"
   monitor_interval: "int(10,300)?"
   reattach_retries: "int(0,10)?"
@@ -80,4 +81,5 @@ schema:
     - name: str
       device_or_bus_id: str
       server: "str?"
+      port: port?
   log_auto_scroll: list(when_not_paused|always)

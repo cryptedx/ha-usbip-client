@@ -221,6 +221,19 @@ class TestFlappingDetection:
         # older recoveries fall outside 600s window
         assert record_flapping_recovery(device_key, now=1701.0) is None
 
+    def test_warning_stays_until_the_stable_window_has_passed(self):
+        device_key = "192.168.1.44:1-1.4"
+        for now in (0.0, 60.0, 120.0):
+            record_flapping_recovery(device_key, now=now)
+
+        # The earlier recoveries have left the 600s window by now.
+        assert record_flapping_recovery(device_key, now=820.0) is None
+        assert evaluate_flapping_clear(device_key, now=850.0) is None
+
+        cleared = evaluate_flapping_clear(device_key, now=1720.0)
+        assert cleared is not None
+        assert cleared["previous_level"] == "warning"
+
     def test_clears_after_stable_window(self):
         device_key = "192.168.1.44:1-1.4"
         record_flapping_recovery(device_key, now=1000.0)
@@ -878,6 +891,65 @@ class TestRecoveryPacing:
         for now in (0, 30, 60):
             record_recovery_failure("srv:1-1", now=now)
         assert recovery_due("srv:1-2", now=61)
+
+
+class TestTransitionalAppStates:
+    """An unreadable or still starting app is not down."""
+
+    @pytest.fixture(autouse=True)
+    def _patched(self, mocker):
+        clear_app_health_state()
+        self.state = mocker.patch("usbip_lib.monitor.get_app_state")
+        self.notify = mocker.patch("usbip_lib.monitor.send_ha_notification")
+        self.event = mocker.patch("usbip_lib.monitor.write_event")
+        self.logger = mocker.Mock()
+
+    def _cycle(self, state, now=0):
+        self.state.return_value = state
+        return check_dependent_app_health(
+            [{"name": "Z2M", "slug": "z2m"}], 0, self.logger, now=now
+        )
+
+    @pytest.mark.parametrize("state", ["unknown", "startup", "stopping"])
+    def test_is_not_reported_as_down(self, state):
+        for current in ("started", state, state, "started"):
+            self._cycle(current)
+
+        self.notify.assert_not_called()
+        self.event.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "states", [["unknown"], ["startup"], ["unknown", "startup"]]
+    )
+    def test_is_reported_once_when_it_lasts(self, states):
+        results = [self._cycle(states[i % len(states)], now=i * 30) for i in range(100)]
+
+        # From 300 seconds on.
+        assert results == [[]] * 10 + [["Z2M"]] * 90
+        assert self.notify.call_count == 1
+        assert self.notify.call_args.kwargs["notification_type"] == "app_down"
+
+        assert self._cycle("started", now=3000) == []
+        assert self.event.call_args.args[0] == "app_health_ok"
+
+    def test_short_gaps_do_not_add_up(self):
+        for now in range(0, 3000, 30):
+            state = "started" if now % 240 == 0 else "unknown"
+            assert self._cycle(state, now=now) == []
+
+        self.notify.assert_not_called()
+
+    def test_unreadable_state_is_logged_once(self):
+        for current in ("started", "unknown", "unknown"):
+            self._cycle(current)
+
+        assert self.logger.warning.call_count == 1
+
+    def test_failure_after_an_unreadable_state_is_reported_once(self):
+        for current in ("started", "unknown", "error", "unknown", "error"):
+            self._cycle(current)
+
+        assert self.notify.call_count == 1
 
 
 class TestRestartBudget:

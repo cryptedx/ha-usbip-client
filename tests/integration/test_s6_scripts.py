@@ -243,11 +243,9 @@ class TestRunServiceLogic:
         write_device_manifest(SAMPLE_DEVICE_MANIFEST, mock_full_env["manifest_file"])
 
         Mock = pytest.importorskip("unittest.mock").Mock
-        # Dev1: pre-detach ok, attach ok; Dev2: pre-detach ok, 3x attach fail
+        # Dev1: attach ok; Dev2: 3x attach fail
         mock_full_env["subprocess"].side_effect = [
-            Mock(returncode=0, stdout="", stderr=""),  # dev1 pre-detach
             Mock(returncode=0, stdout="", stderr=""),  # dev1 attach
-            Mock(returncode=0, stdout="", stderr=""),  # dev2 pre-detach
             Mock(returncode=1, stdout="", stderr="err"),  # dev2 attach 1
             Mock(returncode=1, stdout="", stderr="err"),  # dev2 attach 2
             Mock(returncode=1, stdout="", stderr="err"),  # dev2 attach 3
@@ -621,7 +619,9 @@ class TestMonitorFindsMovedStick:
             "retries": 3,
         }
 
-    def _run(self, mocker, tmp_path, host, manifest, *, before_cycle=None):
+    def _run(
+        self, mocker, tmp_path, host, manifest, *, before_cycle=None, devices=None
+    ):
         """Run the monitor script for one cycle, plus one per later change."""
         before_cycle = before_cycle or {}
         manifest_file = tmp_path / "manifest.json"
@@ -630,7 +630,8 @@ class TestMonitorFindsMovedStick:
             "usbipd_server_address": "usbip-host",
             "monitor_interval": 30,
             "reattach_retries": 1,
-            "devices": [
+            "devices": devices
+            or [
                 {"name": d["name"], "device_or_bus_id": d["configured_as"]}
                 for d in manifest
             ],
@@ -780,3 +781,301 @@ class TestMonitorFindsMovedStick:
         assert host.attached == {"1-1.3"}
         assert ports == {"Zigbee": "1-1.3"}
         assert problems == []
+
+    def test_stick_attached_by_hand_at_its_new_port_is_recognized(
+        self, mocker, tmp_path
+    ):
+        # Attached from the WebUI: the server no longer offers the stick.
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+        host.attached.add("1-1.3")
+
+        ports, problems = self._run(
+            mocker, tmp_path, host, [self._entry("Zigbee", "1-1.4", self.ZIGBEE)]
+        )
+
+        assert ports == {"Zigbee": "1-1.3"}
+        assert problems == []
+        self.notify.assert_not_called()
+
+    def test_stick_missing_at_startup_and_attached_by_hand_is_recognized(
+        self, mocker, tmp_path
+    ):
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+        host.attached.add("1-1.3")
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [],
+            devices=[{"name": "Zigbee", "device_or_bus_id": self.ZIGBEE}],
+        )
+
+        assert ports == {"Zigbee": "1-1.3"}
+        assert problems == []
+
+    @pytest.mark.parametrize("known_port", ["1-1.3", "1-1.4"])
+    def test_stick_attached_during_the_server_search_is_not_lost(
+        self, mocker, tmp_path, known_port
+    ):
+        # Asking the server for the absent Z-Wave stick takes a while; the
+        # Zigbee stick is attached in the meantime.
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+        run_cmd = host.run_cmd
+
+        def attach_while_listing(cmd, timeout=15):
+            result = run_cmd(cmd, timeout)
+            if cmd[:2] == ["usbip", "list"]:
+                host.attached.add("1-1.3")
+            return result
+
+        host.run_cmd = attach_while_listing
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [self._entry("Zigbee", known_port, self.ZIGBEE)],
+            devices=[
+                {"name": "Zigbee", "device_or_bus_id": self.ZIGBEE},
+                {"name": "Z-Wave", "device_or_bus_id": self.ZWAVE},
+            ],
+        )
+
+        assert ports == {"Zigbee": "1-1.3"}
+        assert problems == ["Z-Wave"]
+        self.notify.assert_not_called()
+
+    def test_device_id_in_upper_case_is_found(self, mocker, tmp_path):
+        host = FakeUsbipHost({"1-1.3": self.ZIGBEE})
+
+        ports, problems = self._run(
+            mocker,
+            tmp_path,
+            host,
+            [self._entry("Zigbee", "1-1.4", self.ZIGBEE.upper())],
+        )
+
+        assert ports == {"Zigbee": "1-1.3"}
+        assert problems == []
+
+
+class TestInitDevicesScript:
+    PATH = Path(__file__).resolve().parents[2] / (
+        "rootfs/etc/cont-init.d/init_devices.py"
+    )
+    DEVICE = {"name": "Stick", "device_or_bus_id": "1-1.4", "server": "10.0.0.9"}
+
+    def _run(self, mocker, configs):
+        read = mocker.patch("usbip_lib.config.get_app_config", side_effect=configs)
+        mocker.patch("usbip_lib.logging_setup.setup_logging")
+        mocker.patch("usbip_lib.events.write_event")
+        mocker.patch("usbip_lib.usbip.detach_leftover_ports", return_value=0)
+        discover = mocker.patch("usbip_lib.usbip.discover_devices", return_value=[])
+        write = mocker.patch("usbip_lib.usbip.write_device_manifest")
+        mocker.patch("time.sleep")
+        with pytest.raises(SystemExit) as stopped:
+            runpy.run_path(str(self.PATH))
+        return stopped.value.code, read, discover, write
+
+    def test_waits_for_the_supervisor(self, mocker):
+        config = {"usbipd_server_address": "10.0.0.9", "devices": [self.DEVICE]}
+
+        code, read, _, write = self._run(mocker, [{}, {}, config])
+
+        assert code == 0
+        assert read.call_count == 3
+        assert [d["bus_id"] for d in write.call_args.args[0]] == ["1-1.4"]
+
+    def test_fails_when_the_options_stay_unreadable(self, mocker):
+        code, _, _, write = self._run(mocker, [{}] * 100)
+
+        assert code == 1
+        write.assert_not_called()
+
+    def test_server_per_device_is_enough(self, mocker):
+        config = {"usbipd_server_address": "", "devices": [self.DEVICE]}
+
+        code, _, discover, _ = self._run(mocker, [config])
+
+        assert code == 0
+        discover.assert_called_once_with(["10.0.0.9"])
+
+    def test_global_port_applies_to_the_server_of_a_device(self, mocker):
+        config = {
+            "usbipd_server_address": "",
+            "usbipd_server_port": 4000,
+            "devices": [self.DEVICE],
+        }
+
+        code, _, discover, _ = self._run(mocker, [config])
+
+        assert code == 0
+        discover.assert_called_once_with(["10.0.0.9:4000"])
+
+    def test_fails_without_any_server(self, mocker):
+        code, _, _, write = self._run(
+            mocker, [{"usbipd_server_address": "", "devices": []}]
+        )
+
+        assert code == 1
+        write.assert_not_called()
+
+
+class TestInitWithInvalidPorts:
+    INIT_PATH = MONITOR_RUN_PATH.parents[2] / "cont-init.d/init_devices.py"
+
+    @pytest.mark.parametrize("address", ["usbip-host", "usbip-host:70000"])
+    def test_only_the_invalid_servers_are_skipped(self, mocker, address):
+        config = {
+            "usbipd_server_address": address,
+            "devices": [
+                {"name": "A", "device_or_bus_id": "1-1", "server": "other:0"},
+                {"name": "B", "device_or_bus_id": "1-1", "server": "good"},
+            ],
+        }
+        logger = mocker.patch("usbip_lib.logging_setup.setup_logging").return_value
+        mocker.patch("usbip_lib.config.get_app_config", return_value=config)
+        mocker.patch("usbip_lib.usbip.detach_leftover_ports", return_value=0)
+        mocker.patch("usbip_lib.events.write_event")
+        mocker.patch("usbip_lib.usbip.discover_devices", return_value=[])
+        write = mocker.patch("usbip_lib.usbip.write_device_manifest")
+
+        with pytest.raises(SystemExit) as stopped:
+            runpy.run_path(str(self.INIT_PATH))
+
+        assert stopped.value.code == 0
+        assert [d["name"] for d in write.call_args.args[0]] == ["B"]
+        errors = [call.args[1] for call in logger.error.call_args_list]
+        assert any("server of A" in e for e in errors)
+        assert any("usbipd_server_address" in e for e in errors) == (
+            address != "usbip-host"
+        )
+
+
+class TestTwoServersOnOneHost:
+    """The same bus ID and device ID on two ports of one host."""
+
+    STICK = "10c4:ea60"
+    CONFIG = {
+        "usbipd_server_address": "usbip-host",
+        "attach_delay": 0,
+        "devices": [
+            {"name": "A", "device_or_bus_id": STICK},
+            {"name": "B", "device_or_bus_id": STICK, "port": 4000},
+        ],
+    }
+
+    def _servers(self, mocker, tmp_path):
+        servers = {
+            3240: FakeUsbipHost({"1-1": self.STICK}),
+            4000: FakeUsbipHost({"1-1": self.STICK}),
+        }
+
+        def run_cmd(cmd, timeout=15):
+            if cmd == ["usbip", "port"]:
+                return (
+                    0,
+                    "".join(
+                        host.run_cmd(cmd)[1].replace(":3240/", f":{port}/")
+                        for port, host in servers.items()
+                    ),
+                    "",
+                )
+            if cmd[1] == "--tcp-port":
+                return servers[int(cmd[2])].run_cmd(["usbip", *cmd[3:]])
+            return servers[3240].run_cmd(cmd)
+
+        mocker.patch("usbip_lib.usbip.run_cmd", side_effect=run_cmd)
+        mocker.patch(
+            "usbip_lib.usbip.DEVICE_MANIFEST_FILE", str(tmp_path / "manifest.json")
+        )
+        mocker.patch("usbip_lib.monitor.write_event")
+        mocker.patch("time.sleep")
+        return servers
+
+    def _attach_all(self):
+        from usbip_lib.config import get_unique_servers
+        from usbip_lib.usbip import (
+            attach_all_from_manifest,
+            build_device_manifest,
+            discover_devices,
+        )
+
+        discovery = discover_devices(sorted(get_unique_servers(self.CONFIG)))
+        manifest = build_device_manifest(self.CONFIG, discovery)
+        assert attach_all_from_manifest(manifest) == (2, 0)
+        return manifest
+
+    def test_both_are_attached_and_recognized(self, mocker, tmp_path):
+        from usbip_lib.monitor import find_missing_devices, find_unresolved_devices
+        from usbip_lib.usbip import parse_usbip_port
+
+        servers = self._servers(mocker, tmp_path)
+        manifest = self._attach_all()
+
+        assert servers[3240].attached == servers[4000].attached == {"1-1"}
+        assert find_missing_devices(manifest, parse_usbip_port()) == []
+        assert find_unresolved_devices(self.CONFIG, manifest) == []
+
+    def test_only_the_lost_one_is_reattached(self, mocker, tmp_path):
+        from usbip_lib.monitor import (
+            attempt_reattach,
+            find_missing_devices,
+            manifest_device_key,
+        )
+        from usbip_lib.usbip import parse_usbip_port
+
+        servers = self._servers(mocker, tmp_path)
+        manifest = self._attach_all()
+        servers[4000].attached.clear()
+        servers[4000].plugged = {"1-2": self.STICK}
+
+        missing = find_missing_devices(manifest, parse_usbip_port())
+        assert [d["name"] for d in missing] == ["B"]
+        assert len({manifest_device_key(d) for d in manifest}) == 2
+
+        assert attempt_reattach(missing[0], 1, mocker.Mock(), manifest) is True
+        assert servers[4000].attached == {"1-2"}
+        assert find_missing_devices(manifest, parse_usbip_port()) == []
+
+    def test_unoffered_device_is_looked_up_on_its_port(self, mocker, tmp_path):
+        from usbip_lib.monitor import (
+            find_unresolved_devices,
+            resolve_unresolved_devices,
+        )
+        from usbip_lib.usbip import build_device_manifest, discover_devices
+
+        servers = self._servers(mocker, tmp_path)
+        servers[4000].reachable = False
+        manifest = build_device_manifest(
+            self.CONFIG, discover_devices(["usbip-host", "usbip-host:4000"])
+        )
+        unresolved = find_unresolved_devices(self.CONFIG, manifest)
+        assert [(d["name"], d["server"]) for d in unresolved] == [
+            ("B", "usbip-host:4000")
+        ]
+
+        servers[4000].reachable = True
+        manifest = resolve_unresolved_devices(
+            self.CONFIG, manifest, unresolved, mocker.Mock()
+        )
+        assert [d["server"] for d in manifest] == ["usbip-host", "usbip-host:4000"]
+
+    def test_attached_by_hand_is_recognized_on_its_port(self, mocker, tmp_path):
+        from usbip_lib.monitor import adopt_attached_devices
+        from usbip_lib.usbip import parse_usbip_port
+
+        servers = self._servers(mocker, tmp_path)
+        manifest = self._attach_all()
+        servers[4000].plugged = {"1-2": self.STICK}
+        servers[4000].attached = {"1-2"}
+
+        manifest = adopt_attached_devices(
+            self.CONFIG, manifest, parse_usbip_port(), mocker.Mock()
+        )
+
+        assert [(d["server"], d["bus_id"]) for d in manifest] == [
+            ("usbip-host", "1-1"),
+            ("usbip-host:4000", "1-2"),
+        ]
